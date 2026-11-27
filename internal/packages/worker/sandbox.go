@@ -56,5 +56,6 @@ func (w *WorkerService) ExecInSandbox(sandboxID string, cmd *sandboxmgr.Command)
 	if err != nil {
 		return sandboxmgr.ExecResponse{}, fmt.Errorf("failed to exec in sandbox %s: %w", sandboxID, err)
 	}
+
 	return resp, nil
 }
