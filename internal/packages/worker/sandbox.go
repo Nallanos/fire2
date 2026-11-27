@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"fmt"
 
 	orchestratorv1 "github/nallanos/fire2/gen/orchestrator/v1"
 	"github/nallanos/fire2/internal/packages/sandboxmgr"
@@ -16,6 +17,7 @@ type SandboxManager interface {
 	Snapshot() []*orchestratorv1.SandboxInventoryEntry
 	SetCapacity(capacity int)
 	Events() <-chan sandboxmgr.StateChange
+	Exec(cmd *sandboxmgr.Command) (sandboxmgr.ExecResponse, error)
 }
 
 // CreateSandbox boots the sandbox's VM. It is idempotent: a sandbox already
@@ -47,4 +49,12 @@ func (w *WorkerService) ListRunningSandboxes(ctx context.Context) []string {
 		ids = append(ids, e.GetSandboxId())
 	}
 	return ids
+}
+
+func (w *WorkerService) ExecInSandbox(sandboxID string, cmd *sandboxmgr.Command) (sandboxmgr.ExecResponse, error) {
+	resp, err := w.sandboxes.Exec(cmd)
+	if err != nil {
+		return sandboxmgr.ExecResponse{}, fmt.Errorf("failed to exec in sandbox %s: %w", sandboxID, err)
+	}
+	return resp, nil
 }

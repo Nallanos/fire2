@@ -74,6 +74,13 @@ type CreateSandboxInput struct {
 	PreviewURL string
 }
 
+type ExecInSandboxInput struct {
+	Argv      []string
+	Env       map[string]string
+	SandboxID string
+	cwd       string
+}
+
 // NewWorkerFromHeartbeat builds a Worker ready for repo.Register or repo.Update
 // from heartbeat params received by the orchestrator.
 func NewWorkerFromHeartbeat(p HeartbeatParams) Worker {

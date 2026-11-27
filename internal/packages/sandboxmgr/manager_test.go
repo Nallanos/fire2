@@ -61,6 +61,11 @@ func (f *fakeVM) Cleanup() error {
 	return nil
 }
 
+// Exec is not simulated: no test runs a command in a fake VM yet.
+func (f *fakeVM) Exec(*Command) (ExecResponse, error) {
+	return ExecResponse{}, nil
+}
+
 func (f *fakeVM) set(fn func(*fakeVM)) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

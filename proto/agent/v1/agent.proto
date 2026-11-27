@@ -1,0 +1,30 @@
+syntax = "proto3";
+
+package agent.v1;
+
+option go_package = "github/nallanos/fire2/gen/agent/v1;agent";
+
+service AgentService {
+    rpc Exec(stream ExecInput) returns (stream ExecOutput);
+}
+
+message ExecStart {
+    repeated string args = 2;
+    map<string, string> env = 3;
+    string cwd = 4;
+}
+
+message ExecInput {
+    oneof input {
+        ExecStart start = 1;
+        bytes stdin = 2;
+    }
+}
+
+message ExecOutput {
+    oneof output {
+        bytes stdout = 1;
+        bytes stderr = 2;
+        int32 exitCode = 3;
+    }
+}

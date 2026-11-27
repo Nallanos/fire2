@@ -47,7 +47,7 @@ func fakeFirecracker(args []string) int {
 	if err != nil {
 		return 2
 	}
-	var cfg vmConfig
+	var cfg VMConfig
 	if err := json.Unmarshal(raw, &cfg); err != nil || cfg.BootSource.KernelImagePath == "" ||
 		len(cfg.Drives) != 1 || !cfg.Drives[0].IsRootDevice || cfg.MachineConfig.VcpuCount == 0 {
 		return 3

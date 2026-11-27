@@ -46,6 +46,10 @@ var (
 	// errServiceExited is returned when a command reaches a Service whose
 	// goroutine has already exited.
 	errServiceExited = errors.New("sandbox service exited")
+
+	// ErrSandboxNotRunning is returned when a command is sent to a sandbox
+	// whose VM is not running.
+	ErrSandboxNotRunning = errors.New("sandbox is not running")
 )
 
 // CreateInput carries what a Service needs to boot a sandbox's VM.
@@ -53,4 +57,19 @@ type CreateInput struct {
 	ID         string
 	VcpuCount  int32
 	MemSizeMib int32
+}
+
+// Command is a command to run inside a sandbox's VM.
+type Command struct {
+	Argv      []string
+	Env       map[string]string
+	Cwd       string
+	SandboxID string
+}
+
+// ExecResponse is the outcome of a Command executed inside a sandbox's VM.
+type ExecResponse struct {
+	ExitCode int32
+	Stdout   []byte
+	Stderr   []byte
 }

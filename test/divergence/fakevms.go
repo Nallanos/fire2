@@ -121,6 +121,11 @@ func (f *FakeVMs) Events() <-chan sandboxmgr.StateChange {
 	return f.events
 }
 
+// Exec is not simulated: no divergence scenario runs commands in a VM.
+func (f *FakeVMs) Exec(*sandboxmgr.Command) (sandboxmgr.ExecResponse, error) {
+	return sandboxmgr.ExecResponse{}, nil
+}
+
 // emit never blocks. The caller holds f.mu.
 func (f *FakeVMs) emit(sandboxID string, st sandboxmgr.State) {
 	select {

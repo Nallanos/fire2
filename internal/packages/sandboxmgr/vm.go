@@ -23,6 +23,10 @@ type vm interface {
 	Wait(ctx context.Context) error
 	// State samples the VM's state. An error means it could not be queried.
 	State(ctx context.Context) (State, error)
+
+	// Exec executes a command in the VM. It is a no-op if the VM is not running.
+	Exec(cmd *Command) (ExecResponse, error)
+
 	// Cleanup releases the VM's resources on disk. Call it after Stop.
 	Cleanup() error
 }
@@ -171,7 +175,23 @@ func (f *firecrackerVM) Create(ctx context.Context) error {
 	}
 	return waitRunning(ctx, f.client.State, f.client.Done(), bootTimeout, bootPoll)
 }
+func (f *firecrackerVM) Exec(cmd *Command) (ExecResponse, error) {
+	execReq := runtimeClient.ExecRequest{
+		Argv: cmd.Argv,
+		Cwd:  cmd.Cwd,
+		Env:  cmd.Env,
+	}
 
+	resp, err := f.client.Exec(execReq)
+	if err != nil {
+		return ExecResponse{}, fmt.Errorf("exec command: %w", err)
+	}
+	return ExecResponse{
+		ExitCode: resp.ExitCode,
+		Stdout:   resp.Stdout,
+		Stderr:   resp.Stderr,
+	}, nil
+}
 func (f *firecrackerVM) Stop() error                              { return f.client.Stop() }
 func (f *firecrackerVM) Wait(ctx context.Context) error           { return f.client.Wait(ctx) }
 func (f *firecrackerVM) State(ctx context.Context) (State, error) { return f.client.State(ctx) }
@@ -187,6 +207,9 @@ func (f *firecrackerVM) Cleanup() error {
 		return fmt.Errorf("remove sandbox dir: %w", err)
 	}
 	return nil
+}
+func (f *firecrackerVM) ReadVMConfig() (runtimeClient.VMConfig, error) {
+	return f.client.ReadVMConfig()
 }
 
 // waitRunning polls state until the VM runs. It fails if the VM is gone

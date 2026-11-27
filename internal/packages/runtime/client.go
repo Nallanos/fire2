@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -40,8 +41,26 @@ type SpawnRequest struct {
 	BootArgs   string
 }
 
-const sandboxDirEnv = "FIRECRACKER_SANDBOX_DIR"
-const defaultSandboxBaseDir = "/tmp"
+// ExecRequest describes a command to run inside the VM.
+type ExecRequest struct {
+	Argv []string
+	Cwd  string
+	Env  map[string]string
+}
+
+type ExecResponse struct {
+	ExitCode int32
+	Stdout   []byte
+	Stderr   []byte
+}
+
+const (
+	sandboxDirEnv         = "FIRECRACKER_SANDBOX_DIR"
+	defaultSandboxBaseDir = "/tmp"
+	execSocketName        = "exec.sock"
+	execSocketPort        = 1024
+	guestCID              = 3
+)
 
 // SandboxBaseDir returns the directory under which every sandbox gets its
 // own subdirectory (sockets, vm.json, logs). Configurable via
@@ -54,9 +73,7 @@ func SandboxBaseDir() string {
 	return defaultSandboxBaseDir
 }
 
-// NewClient creates the sandbox's directory, for a VM about to be spawned. The
-// ID must be a sandbox ID (a UUID): it names a directory the worker later
-// removes recursively, as root.
+// NewClient creates the sandbox's directory, for a VM about to be spawned.
 func NewClient(sandboxId string) (*Client, error) {
 	if err := CheckSandboxID(sandboxId); err != nil {
 		return nil, err
@@ -69,8 +86,7 @@ func NewClient(sandboxId string) (*Client, error) {
 }
 
 // Attach reconnects to the VM a previous worker process left running. It
-// fails with shim.ErrShimGone if the sandbox has no live shim, and with
-// ErrInvalidSandboxID if the ID is not a sandbox ID.
+// fails with shim.ErrShimGone if the sandbox has no live shim.
 func Attach(sandboxId string) (*Client, error) {
 	if err := CheckSandboxID(sandboxId); err != nil {
 		return nil, err
@@ -109,11 +125,12 @@ func (c *Client) Spawn(req SpawnRequest) error {
 	return nil
 }
 
-// vmConfig is Firecracker's --config-file format.
-type vmConfig struct {
+// VMConfig is Firecracker's --config-file format.
+type VMConfig struct {
 	BootSource    bootSource    `json:"boot-source"`
 	Drives        []drive       `json:"drives"`
 	MachineConfig machineConfig `json:"machine-config"`
+	VSock         vsock         `json:"vsock"`
 }
 
 type bootSource struct {
@@ -133,8 +150,13 @@ type machineConfig struct {
 	MemSizeMib int32 `json:"mem_size_mib"`
 }
 
+type vsock struct {
+	UDSPath  string `json:"uds_path"`
+	GuestCID uint32 `json:"guest_cid"`
+}
+
 func writeVMConfig(path string, req SpawnRequest) error {
-	raw, err := json.MarshalIndent(vmConfig{
+	raw, err := json.MarshalIndent(VMConfig{
 		BootSource: bootSource{KernelImagePath: req.KernelPath, BootArgs: req.BootArgs},
 		Drives: []drive{{
 			DriveID:      "rootfs",
@@ -142,6 +164,7 @@ func writeVMConfig(path string, req SpawnRequest) error {
 			IsRootDevice: true,
 		}},
 		MachineConfig: machineConfig{VcpuCount: req.VcpuCount, MemSizeMib: req.MemSizeMib},
+		VSock:         vsock{UDSPath: shim.Path(filepath.Dir(path), execSocketName), GuestCID: guestCID},
 	}, "", "  ")
 	if err != nil {
 		return err
@@ -150,6 +173,19 @@ func writeVMConfig(path string, req SpawnRequest) error {
 		return fmt.Errorf("write vm config: %w", err)
 	}
 	return nil
+}
+
+func (c *Client) ReadVMConfig() (VMConfig, error) {
+	configPath := shim.Path(c.Dir, shim.ConfigFile)
+	raw, err := os.ReadFile(configPath)
+	if err != nil {
+		return VMConfig{}, fmt.Errorf("read vm config: %w", err)
+	}
+	var cfg VMConfig
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return VMConfig{}, fmt.Errorf("parse vm config: %w", err)
+	}
+	return cfg, nil
 }
 
 // Stop stops the VM and returns once it is gone. A no-op if it was never
@@ -181,4 +217,19 @@ func (c *Client) Done() <-chan struct{} {
 		return nil
 	}
 	return c.handle.Done()
+}
+
+func (c *Client) Exec(req ExecRequest) (ExecResponse, error) {
+	if c.handle == nil {
+		return ExecResponse{}, fmt.Errorf("vm not spawned")
+	}
+
+	conn, err := net.Dial("unix", shim.Path(c.Dir, execSocketName))
+	if err != nil {
+		return ExecResponse{}, fmt.Errorf("dial exec socket: %w", err)
+	}
+
+	fmt.Fprintf(conn, "CONNECT %d\n", execSocketPort)
+
+	return ExecResponse{}, fmt.Errorf("exec not implemented yet")
 }

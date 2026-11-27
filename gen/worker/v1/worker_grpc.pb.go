@@ -24,6 +24,7 @@ const (
 	WorkerService_RemoveSandbox_FullMethodName        = "/worker.v1.WorkerService/RemoveSandbox"
 	WorkerService_ListRunningSandboxes_FullMethodName = "/worker.v1.WorkerService/ListRunningSandboxes"
 	WorkerService_GetWorkerInfo_FullMethodName        = "/worker.v1.WorkerService/GetWorkerInfo"
+	WorkerService_ExecInSandbox_FullMethodName        = "/worker.v1.WorkerService/ExecInSandbox"
 )
 
 // WorkerServiceClient is the client API for WorkerService service.
@@ -35,6 +36,7 @@ type WorkerServiceClient interface {
 	RemoveSandbox(ctx context.Context, in *RemoveSandboxRequest, opts ...grpc.CallOption) (*RemoveSandboxResponse, error)
 	ListRunningSandboxes(ctx context.Context, in *ListRunningSandboxesRequest, opts ...grpc.CallOption) (*ListRunningSandboxesResponse, error)
 	GetWorkerInfo(ctx context.Context, in *GetWorkerInfoRequest, opts ...grpc.CallOption) (*GetWorkerInfoResponse, error)
+	ExecInSandbox(ctx context.Context, in *ExecInSandboxRequest, opts ...grpc.CallOption) (*ExecInSandboxResponse, error)
 }
 
 type workerServiceClient struct {
@@ -95,6 +97,16 @@ func (c *workerServiceClient) GetWorkerInfo(ctx context.Context, in *GetWorkerIn
 	return out, nil
 }
 
+func (c *workerServiceClient) ExecInSandbox(ctx context.Context, in *ExecInSandboxRequest, opts ...grpc.CallOption) (*ExecInSandboxResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ExecInSandboxResponse)
+	err := c.cc.Invoke(ctx, WorkerService_ExecInSandbox_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // WorkerServiceServer is the server API for WorkerService service.
 // All implementations must embed UnimplementedWorkerServiceServer
 // for forward compatibility.
@@ -104,6 +116,7 @@ type WorkerServiceServer interface {
 	RemoveSandbox(context.Context, *RemoveSandboxRequest) (*RemoveSandboxResponse, error)
 	ListRunningSandboxes(context.Context, *ListRunningSandboxesRequest) (*ListRunningSandboxesResponse, error)
 	GetWorkerInfo(context.Context, *GetWorkerInfoRequest) (*GetWorkerInfoResponse, error)
+	ExecInSandbox(context.Context, *ExecInSandboxRequest) (*ExecInSandboxResponse, error)
 	mustEmbedUnimplementedWorkerServiceServer()
 }
 
@@ -128,6 +141,9 @@ func (UnimplementedWorkerServiceServer) ListRunningSandboxes(context.Context, *L
 }
 func (UnimplementedWorkerServiceServer) GetWorkerInfo(context.Context, *GetWorkerInfoRequest) (*GetWorkerInfoResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetWorkerInfo not implemented")
+}
+func (UnimplementedWorkerServiceServer) ExecInSandbox(context.Context, *ExecInSandboxRequest) (*ExecInSandboxResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ExecInSandbox not implemented")
 }
 func (UnimplementedWorkerServiceServer) mustEmbedUnimplementedWorkerServiceServer() {}
 func (UnimplementedWorkerServiceServer) testEmbeddedByValue()                       {}
@@ -240,6 +256,24 @@ func _WorkerService_GetWorkerInfo_Handler(srv interface{}, ctx context.Context, 
 	return interceptor(ctx, in, info, handler)
 }
 
+func _WorkerService_ExecInSandbox_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ExecInSandboxRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(WorkerServiceServer).ExecInSandbox(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: WorkerService_ExecInSandbox_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(WorkerServiceServer).ExecInSandbox(ctx, req.(*ExecInSandboxRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // WorkerService_ServiceDesc is the grpc.ServiceDesc for WorkerService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -266,6 +300,10 @@ var WorkerService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetWorkerInfo",
 			Handler:    _WorkerService_GetWorkerInfo_Handler,
+		},
+		{
+			MethodName: "ExecInSandbox",
+			Handler:    _WorkerService_ExecInSandbox_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

@@ -111,6 +111,32 @@ func (s *WorkerGRPCServer) ListRunningSandboxes(ctx context.Context, req *worker
 	}, nil
 }
 
+func (s *WorkerGRPCServer) ExecInSandbox(ctx context.Context, req *workerv1.ExecInSandboxRequest) (*workerv1.ExecInSandboxResponse, error) {
+	if err := checkSandboxID(req.SandboxId); err != nil {
+		return nil, err
+	}
+
+	input := &sandboxmgr.Command{
+		Argv:      req.GetArgv(),
+		Env:       req.GetEnv(),
+		Cwd:       req.GetCwd(),
+		SandboxID: req.GetSandboxId(),
+	}
+
+	ExecResp, err := s.service.ExecInSandbox(req.SandboxId, input)
+	if err != nil {
+		return nil, err
+	}
+
+	resp := &workerv1.ExecInSandboxResponse{
+		ExitCode: ExecResp.ExitCode,
+		Stdout:   ExecResp.Stdout,
+		Stderr:   ExecResp.Stderr,
+	}
+
+	return resp, nil
+}
+
 func (s *WorkerGRPCServer) GetWorkerInfo(ctx context.Context, req *workerv1.GetWorkerInfoRequest) (*workerv1.GetWorkerInfoResponse, error) {
 	worker_info, err := s.service.GetWorkerInfo(ctx)
 	if err != nil {

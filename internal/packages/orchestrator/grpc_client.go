@@ -57,6 +57,10 @@ func CreateSandboxOnLeastUsedWorker(ctx context.Context, workers []workerpkg.Wor
 	return CreateSandboxOnLeastUsedWorkerWithScheduler(ctx, NewScheduler(), workers, req)
 }
 
+func (c *Client) Exec(ctx context.Context, req *workerv1.ExecInSandboxRequest) (*workerv1.ExecInSandboxResponse, error) {
+	return c.worker.ExecInSandbox(ctx, req)
+}
+
 func CreateSandboxOnLeastUsedWorkerWithScheduler(ctx context.Context, scheduler *Scheduler, workers []workerpkg.Worker, req *workerv1.CreateSandboxRequest) (*workerv1.CreateSandboxResponse, error) {
 	if scheduler == nil {
 		scheduler = NewScheduler()

@@ -65,6 +65,12 @@ type createSandboxRequest struct {
 	MemSizeMib int32  `json:"mem_size_mib"`
 }
 
+type execRequest struct {
+	Command []string          `json:"command"`
+	Env     map[string]string `json:"env"`
+	Cwd     string            `json:"cwd"`
+}
+
 // Defaults match the Firecracker config validated manually during
 // development. Applied whenever the caller doesn't specify a value, so
 // requests from clients unaware of these fields still get a Firecracker-valid
@@ -427,6 +433,78 @@ func (h *HTTPHandlers) deleteSandbox(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.WriteHeader(http.StatusAccepted)
+}
+
+func (h *HTTPHandlers) exec(w http.ResponseWriter, r *http.Request) {
+	user, ok := UserFromContext(r.Context())
+	if !ok {
+		http.Error(w, "authentication required", http.StatusUnauthorized)
+		return
+	}
+
+	var body execRequest
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		http.Error(w, sandboxpkg.ErrMsgInvalidJSON, http.StatusBadRequest)
+		return
+	}
+	if len(body.Command) == 0 {
+		http.Error(w, "command required", http.StatusBadRequest)
+		return
+	}
+
+	id := chi.URLParam(r, "id")
+	if id == "" {
+		http.Error(w, sandboxpkg.ErrMsgIDRequired, http.StatusBadRequest)
+		return
+	}
+
+	sandbox, err := h.sandboxRepo.GetByID(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, sandboxpkg.ErrNotFound) {
+			http.Error(w, sandboxpkg.ErrMsgNotFound, http.StatusNotFound)
+			return
+		}
+		http.Error(w, sandboxpkg.ErrMsgFetchSandboxFailed, http.StatusInternalServerError)
+		return
+	}
+	if sandbox.UserID == nil || *sandbox.UserID != user.ID {
+		http.Error(w, sandboxpkg.ErrMsgNotFound, http.StatusNotFound)
+		return
+	}
+
+	if sandbox.Status != sandboxpkg.StatusRunning {
+		http.Error(w, "sandbox not running", http.StatusBadRequest)
+		return
+	}
+
+	worker, err := h.workerRepo.Get(r.Context(), *sandbox.WorkerID)
+	if err != nil {
+		http.Error(w, sandboxpkg.ErrMsgNotFound, http.StatusInternalServerError)
+		return
+	}
+
+	client, err := NewClient(r.Context(), normalizeWorkerAddress(worker.Address, int32(worker.Port)))
+	if err != nil {
+		http.Error(w, sandboxpkg.ErrMsgNotFound, http.StatusInternalServerError)
+		return
+	}
+
+	defer client.Close()
+
+	// The exec request is proxied to the worker, which will handle the actual execution inside the sandbox.
+	resp, err := client.worker.ExecInSandbox(r.Context(), &workerv1.ExecInSandboxRequest{
+		SandboxId: sandbox.ID,
+		Argv:      body.Command,
+		Env:       body.Env,
+		Cwd:       body.Cwd,
+	})
+	if err != nil {
+		http.Error(w, "failed to execute command in sandbox", http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(resp)
 }
 
 func defaultImageForRuntime(runtime string) string {

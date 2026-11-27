@@ -257,3 +257,22 @@ func (m *Manager) emit(sandboxID string, st State) {
 		slog.Warn("event buffer full, dropping state", "sandbox_id", sandboxID, "state", st.String())
 	}
 }
+
+func (m *Manager) Exec(cmd *Command) (ExecResponse, error) {
+	m.mu.Lock()
+	e, ok := m.services[cmd.SandboxID]
+	if !ok {
+		m.mu.Unlock()
+		return ExecResponse{}, fmt.Errorf("%w: %s", ErrSandboxNotFound, cmd.SandboxID)
+	}
+	if e.state != StateRunning {
+		m.mu.Unlock()
+		return ExecResponse{}, fmt.Errorf("%w: %s", ErrSandboxNotRunning, cmd.SandboxID)
+	}
+	m.mu.Unlock()
+	resp, err := e.svc.vm.Exec(cmd)
+	if err != nil {
+		return ExecResponse{}, fmt.Errorf("%w: %s", err, cmd.SandboxID)
+	}
+	return resp, err
+}
