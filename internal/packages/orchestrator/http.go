@@ -16,6 +16,8 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	workerv1 "github/nallanos/fire2/gen/worker/v1"
 	sandboxpkg "github/nallanos/fire2/internal/packages/sandbox"
@@ -52,6 +54,7 @@ func (h *HTTPHandlers) Routes() http.Handler {
 	r.Get("/", h.listSandboxes)
 	r.Get("/{id}", h.getSandboxByID)
 	r.Delete("/{id}", h.deleteSandbox)
+	r.Post("/{id}/exec", h.exec)
 	return r
 }
 
@@ -70,6 +73,18 @@ type execRequest struct {
 	Env     map[string]string `json:"env"`
 	Cwd     string            `json:"cwd"`
 }
+
+// execResponse is what a finished command returns. A command that exits
+// non-zero is a normal answer (200 with its exit_code), not an error.
+// stdout and stderr are text: bytes that are not valid UTF-8 come out as
+// U+FFFD.
+type execResponse struct {
+	ExitCode int32  `json:"exit_code"`
+	Stdout   string `json:"stdout"`
+	Stderr   string `json:"stderr"`
+}
+
+const errMsgSandboxNotRunning = "sandbox not running"
 
 // Defaults match the Firecracker config validated manually during
 // development. Applied whenever the caller doesn't specify a value, so
@@ -473,7 +488,7 @@ func (h *HTTPHandlers) exec(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if sandbox.Status != sandboxpkg.StatusRunning {
-		http.Error(w, "sandbox not running", http.StatusBadRequest)
+		http.Error(w, errMsgSandboxNotRunning, http.StatusBadRequest)
 		return
 	}
 
@@ -499,12 +514,44 @@ func (h *HTTPHandlers) exec(w http.ResponseWriter, r *http.Request) {
 		Cwd:       body.Cwd,
 	})
 	if err != nil {
-		http.Error(w, "failed to execute command in sandbox", http.StatusInternalServerError)
+		code, msg := execHTTPError(err)
+		if code >= http.StatusInternalServerError {
+			slog.Error("exec in sandbox failed", "sandbox_id", sandbox.ID, "worker_id", worker.ID, "err", err)
+		}
+		http.Error(w, msg, code)
 		return
 	}
 
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(resp)
+	_ = json.NewEncoder(w).Encode(execResponse{
+		ExitCode: resp.GetExitCode(),
+		Stdout:   string(resp.GetStdout()),
+		Stderr:   string(resp.GetStderr()),
+	})
+}
+
+// execHTTPError maps what the worker answered to an exec call onto an HTTP
+// status and a message for the caller. Only InvalidArgument carries the
+// worker's own words: they say what is wrong with the command, the cwd or the
+// environment. The others get a fixed message.
+func execHTTPError(err error) (int, string) {
+	st, _ := status.FromError(err) // not a gRPC error: codes.Unknown, the default case
+	switch st.Code() {
+	case codes.InvalidArgument:
+		return http.StatusBadRequest, st.Message()
+	case codes.NotFound:
+		// The database says running, the worker does not know the sandbox: it
+		// is on its way to being failed by the reaper.
+		return http.StatusNotFound, sandboxpkg.ErrMsgNotFound
+	case codes.FailedPrecondition:
+		return http.StatusBadRequest, errMsgSandboxNotRunning
+	case codes.Unavailable:
+		return http.StatusServiceUnavailable, "sandbox unavailable"
+	case codes.DeadlineExceeded:
+		return http.StatusGatewayTimeout, "command timed out"
+	default:
+		return http.StatusInternalServerError, "failed to execute command in sandbox"
+	}
 }
 
 func defaultImageForRuntime(runtime string) string {
