@@ -110,9 +110,27 @@ ansible-smoke: sandbox-token
 	curl -sS http://$(API_HOST)/api/sandboxes \
 		-H "Authorization: Bearer $$(cat $(SANDBOX_TOKEN_FILE))" | cat
 
+# The agent that runs inside every sandbox VM (cmd/agent). A static binary: it
+# must not depend on the guest's libc.
+.PHONY: agent
+agent:
+	@mkdir -p dist
+	GOOS=linux GOARCH=amd64 CGO_ENABLED=0 $(GO) build -o dist/agent ./cmd/agent
+
+# A sandbox root filesystem with the agent in it: ROOTFS_BASE (an ext4 image
+# with systemd, e.g. Firecracker's Ubuntu 24.04) plus the agent, started at
+# boot, and /home/user. Needs no root. Publish dist/rootfs.ext4 where
+# firecracker_rootfs_url points (see rootfs/install-agent.sh):
+#   make rootfs ROOTFS_BASE=~/ubuntu-24.04.ext4
+.PHONY: rootfs
+rootfs: agent
+	@test -n "$(ROOTFS_BASE)" || { echo "set ROOTFS_BASE=<base rootfs.ext4>"; exit 1; }
+	rootfs/install-agent.sh $(ROOTFS_BASE) dist/agent dist/rootfs.ext4
+
 # One-command real Firecracker boot test: builds cmd/firecracker-smoke for
 # linux/amd64, ships it to FC_HOST, runs it against whatever kernel/rootfs
-# live in FC_IMAGE_DIR there, and cleans up after itself either way.
+# live in FC_IMAGE_DIR there (the rootfs must hold the agent: make rootfs), and
+# cleans up after itself either way.
 # Override for a host provisioned via the real Ansible path once
 # firecracker_kernel_url/firecracker_rootfs_url are set:
 #   make firecracker-smoke FC_IMAGE_DIR=/opt/fire2/firecracker/images

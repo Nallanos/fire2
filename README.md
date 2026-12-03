@@ -81,6 +81,7 @@ and only ever return the caller's own sandboxes.
 | `GET` | `/api/sandboxes` | list, newest first |
 | `GET` | `/api/sandboxes/{id}` | one sandbox, `404` if not yours |
 | `DELETE` | `/api/sandboxes/{id}` | stop and clean up |
+| `POST` | `/api/sandboxes/{id}/exec` | run a command in a `running` sandbox |
 
 ```json
 POST /api/sandboxes
@@ -88,6 +89,20 @@ POST /api/sandboxes
 ```
 
 `runtime` is required; `ttl` defaults to 3600 s, `vcpu_count` to 1, `mem_size_mib` to 256. Those defaults are also the maximum: a worker counts its capacity in sandboxes of that size, so a larger `vcpu_count` or `mem_size_mib` is refused with `400`.
+
+```json
+POST /api/sandboxes/{id}/exec
+{ "command": ["sh", "-c", "echo hi; exit 3"], "env": { "NAME": "value" }, "cwd": "/home/user" }
+
+200 { "exit_code": 3, "stdout": "hi\n", "stderr": "" }
+```
+
+`command` is required (`argv`: the program, then its arguments), `cwd` defaults to `/home/user`.
+A command that exits non-zero is a `200` with its `exit_code`; `stdout` and `stderr` are text.
+`400` for a command, directory or environment the sandbox refuses (the body says which) or a
+sandbox that is not `running`, `404` if the sandbox is not yours, `503` while its agent is not
+reachable yet (a VM is `running` seconds before its guest has started the agent), `504` after
+4 minutes. The command is killed if the client goes away.
 
 ## Project status
 
@@ -121,6 +136,21 @@ make sandbox-smoke     # smoke-test the endpoints
 | `WORKER_CPU_BUDGET` · `WORKER_MEM_BUDGET` | worker | capacity |
 | `FIRECRACKER_IMAGE_DIR` | worker | directory holding `vmlinux` and `rootfs.ext4` |
 | `FIRECRACKER_SANDBOX_DIR` | worker | per-sandbox working directories (default `/tmp`) |
+
+### The sandbox root filesystem
+
+Commands reach a sandbox through an **agent** (`cmd/agent`) that runs inside the VM and
+listens on vsock port 1024; Firecracker exposes that port to the worker as `exec.sock` in the
+sandbox's directory. So the root filesystem must hold the agent, started at boot, and
+`/home/user`. `make rootfs` adds them to a base image (an ext4 with systemd, such as
+Firecracker's Ubuntu 24.04 one), without root and without mounting anything:
+
+```bash
+make rootfs ROOTFS_BASE=~/ubuntu-24.04.ext4   # -> dist/rootfs.ext4
+```
+
+Host `dist/rootfs.ext4` where `firecracker_rootfs_url` points. `make firecracker-smoke` boots a
+VM from the images on a worker and runs a command in it, which fails if the agent is missing.
 
 ### Deploying workers
 

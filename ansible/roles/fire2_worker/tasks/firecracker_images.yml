@@ -4,6 +4,10 @@
 # firecracker_kernel_url/firecracker_rootfs_url are unset — lets the rest of
 # the role keep working before a real object-storage bucket exists.
 #
+# The rootfs must hold the agent (cmd/agent, started at boot): without it a
+# sandbox runs but takes no command. `make rootfs` builds such an image from a
+# base ext4 (rootfs/install-agent.sh); host the result at firecracker_rootfs_url.
+#
 # NOTE: these are read-only templates — never point path_on_host at the
 # rootfs directly, or concurrent VMs will corrupt each other's writes.
 # thinpool.yml imports it into the dm-thin pool as the base volume that

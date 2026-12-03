@@ -1,5 +1,5 @@
 // Command firecracker-smoke drives one real Firecracker VM through
-// runtime.Client end to end (create, boot, stop, cleanup) and reports
+// runtime.Client end to end (create, boot, exec, stop, cleanup) and reports
 // pass/fail. It exercises the exact same code WorkerService.CreateSandbox
 // uses — not a fake — so it catches the class of bug that only shows up
 // against a real kernel/rootfs/socket (stale sockets, bad boot args,
@@ -22,6 +22,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	orchestratorv1 "github/nallanos/fire2/gen/orchestrator/v1"
 	"github/nallanos/fire2/internal/packages/runtime"
@@ -32,7 +34,7 @@ func main() {
 	if err := run(); err != nil {
 		log.Fatalf("FAIL: %v", err)
 	}
-	fmt.Println("PASS: VM created, booted, and stopped cleanly")
+	fmt.Println("PASS: VM created, booted, ran a command, and stopped cleanly")
 }
 
 func run() error {
@@ -93,7 +95,14 @@ func run() error {
 		return fmt.Errorf("Spawn: %w", err)
 	}
 
-	// The shim boots the VM from its config file: wait for it to run.
+	if err := waitRunning(client); err != nil {
+		return err
+	}
+	return checkExec(client)
+}
+
+// waitRunning waits for the VM the shim boots from its config file to run.
+func waitRunning(client *runtime.Client) error {
 	deadline := time.Now().Add(30 * time.Second)
 	for {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -111,6 +120,38 @@ func run() error {
 			return fmt.Errorf("VM not running after 30s: state=%v err=%v", st, err)
 		}
 		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// agentTimeout is how long the guest may take to start its agent once the VM
+// runs: Firecracker reports RUNNING as soon as it has started, the guest's init
+// comes seconds later.
+const agentTimeout = 60 * time.Second
+
+// checkExec runs a command in the VM through the agent, with no cwd: it runs in
+// the agent's default one, which the rootfs must have. It retries while the
+// agent is not reachable yet.
+func checkExec(client *runtime.Client) error {
+	deadline := time.Now().Add(agentTimeout)
+	for {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		res, err := client.Exec(ctx, runtime.ExecRequest{Argv: []string{"echo", "hello"}})
+		cancel()
+		if err == nil {
+			if res.ExitCode != 0 || string(res.Stdout) != "hello\n" {
+				return fmt.Errorf("exec echo hello: exit %d, stdout %q, stderr %q", res.ExitCode, res.Stdout, res.Stderr)
+			}
+			return nil
+		}
+		select {
+		case <-client.Done():
+			return fmt.Errorf("VM exited before the agent answered, see %s", filepath.Join(client.Dir, "firecracker.log"))
+		default:
+		}
+		if status.Code(err) != codes.Unavailable || time.Now().After(deadline) {
+			return fmt.Errorf("exec in the VM: %w (does the rootfs hold the agent? see rootfs/install-agent.sh)", err)
+		}
+		time.Sleep(500 * time.Millisecond)
 	}
 }
 
