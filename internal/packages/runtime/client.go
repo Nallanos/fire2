@@ -3,14 +3,21 @@ package runtime
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
+	agentv1 "github/nallanos/fire2/gen/agent/v1"
 	"github/nallanos/fire2/internal/packages/shim"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 )
 
 // stopGrace is how long Stop lets the shim stop the VM gracefully before
@@ -60,6 +67,7 @@ const (
 	execSocketName        = "exec.sock"
 	execSocketPort        = 1024
 	guestCID              = 3
+	execTimeout           = 4 * 60 * time.Second
 )
 
 // SandboxBaseDir returns the directory under which every sandbox gets its
@@ -219,17 +227,88 @@ func (c *Client) Done() <-chan struct{} {
 	return c.handle.Done()
 }
 
+func dialer(ctx context.Context, addr string) (net.Conn, error) {
+	conn, err := net.Dial("unix", addr)
+	if err != nil {
+		return nil, fmt.Errorf("dial exec socket: %w", err)
+	}
+	defer func() {
+		if err != nil {
+			conn.Close()
+		}
+	}()
+	_, err = fmt.Fprintf(conn, "CONNECT %d\n", execSocketPort)
+	if err != nil {
+		return nil, fmt.Errorf("write exec socket handshake: %w", err)
+	}
+	line, err := readHandshake(conn)
+	if err != nil {
+		return nil, fmt.Errorf("read exec socket handshake: %w", err)
+	}
+	if !strings.HasPrefix(line, "OK ") {
+		conn.Close()
+		return nil, fmt.Errorf("exec socket: %s", strings.TrimSpace(line))
+	}
+	return conn, nil
+}
+
 func (c *Client) Exec(req ExecRequest) (ExecResponse, error) {
 	if c.handle == nil {
 		return ExecResponse{}, fmt.Errorf("vm not spawned")
 	}
 
-	conn, err := net.Dial("unix", shim.Path(c.Dir, execSocketName))
+	dialOpt := grpc.WithContextDialer(dialer)
+	transportCreds := grpc.WithTransportCredentials(insecure.NewCredentials())
+	conn, err := grpc.NewClient("passthrough:///"+shim.Path(c.Dir, execSocketName), dialOpt, transportCreds)
 	if err != nil {
-		return ExecResponse{}, fmt.Errorf("dial exec socket: %w", err)
+		return ExecResponse{}, fmt.Errorf("create grpc client: %w", err)
+	}
+	defer conn.Close()
+	client := agentv1.NewAgentServiceClient(conn)
+	ctx, cancel := context.WithTimeout(context.Background(), execTimeout)
+	defer cancel()
+	stream, err := client.Exec(ctx)
+	if err != nil {
+		return ExecResponse{}, fmt.Errorf("exec failed: %w", err)
 	}
 
-	fmt.Fprintf(conn, "CONNECT %d\n", execSocketPort)
-
-	return ExecResponse{}, fmt.Errorf("exec not implemented yet")
+	err = stream.Send(&agentv1.ExecInput{
+		Input: &agentv1.ExecInput_Start{
+			Start: &agentv1.ExecStart{
+				Args: req.Argv,
+				Cwd:  req.Cwd,
+				Env:  req.Env,
+			},
+		},
+	})
+	if err != nil {
+		return ExecResponse{}, fmt.Errorf("send exec start: %w", err)
+	}
+	closeErr := stream.CloseSend()
+	if closeErr != nil {
+		return ExecResponse{}, fmt.Errorf("close exec stream: %w", closeErr)
+	}
+	res := ExecResponse{}
+	for {
+		out, err := stream.Recv()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return ExecResponse{}, fmt.Errorf("recv exec output: %w", err)
+		}
+		switch o := out.Output.(type) {
+		case *agentv1.ExecOutput_Stdout:
+			res.Stdout = append(res.Stdout, o.Stdout...)
+		case *agentv1.ExecOutput_Stderr:
+			res.Stderr = append(res.Stderr, o.Stderr...)
+		case *agentv1.ExecOutput_ExitCode:
+			res.ExitCode = o.ExitCode
+			return res, nil
+		default:
+			return ExecResponse{}, fmt.Errorf("unknown exec output type %T", o)
+		}
+	}
+	// The only way out of the loop is io.EOF: the exit code message returns.
+	return ExecResponse{}, fmt.Errorf("exec stream closed without exit code")
 }

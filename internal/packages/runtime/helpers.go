@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 )
 
 func CopyFile(src, dst string) error {
@@ -23,4 +24,18 @@ func CopyFile(src, dst string) error {
 		return fmt.Errorf("copy file contents: %w", err)
 	}
 	return nil
+}
+
+func readHandshake(conn io.Reader) (string, error) {
+	var buf [1]byte
+	var line strings.Builder
+
+	for buf[0] != '\n' {
+		_, err := io.ReadFull(conn, buf[:])
+		line.WriteByte(buf[0])
+		if err != nil {
+			return "", fmt.Errorf("read handshake: %w", err)
+		}
+	}
+	return line.String(), nil
 }
