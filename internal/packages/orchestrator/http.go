@@ -514,6 +514,9 @@ func (h *HTTPHandlers) exec(w http.ResponseWriter, r *http.Request) {
 		Cwd:       body.Cwd,
 	})
 	if err != nil {
+		if r.Context().Err() != nil {
+			return // the client left, and the worker killed the command: nobody reads an answer
+		}
 		code, msg := execHTTPError(err)
 		if code >= http.StatusInternalServerError {
 			slog.Error("exec in sandbox failed", "sandbox_id", sandbox.ID, "worker_id", worker.ID, "err", err)

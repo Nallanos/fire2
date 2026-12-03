@@ -79,7 +79,7 @@ type sandboxManagerStub struct {
 func (s *sandboxManagerStub) Create(sandboxmgr.CreateInput) error { return nil }
 func (s *sandboxManagerStub) Stop(string) error                   { return nil }
 func (s *sandboxManagerStub) Remove(string) error                 { return nil }
-func (s *sandboxManagerStub) Exec(*sandboxmgr.Command) (sandboxmgr.ExecResponse, error) {
+func (s *sandboxManagerStub) Exec(context.Context, *sandboxmgr.Command) (sandboxmgr.ExecResponse, error) {
 	return sandboxmgr.ExecResponse{}, nil
 }
 

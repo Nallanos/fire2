@@ -17,7 +17,7 @@ type SandboxManager interface {
 	Snapshot() []*orchestratorv1.SandboxInventoryEntry
 	SetCapacity(capacity int)
 	Events() <-chan sandboxmgr.StateChange
-	Exec(cmd *sandboxmgr.Command) (sandboxmgr.ExecResponse, error)
+	Exec(ctx context.Context, cmd *sandboxmgr.Command) (sandboxmgr.ExecResponse, error)
 }
 
 // CreateSandbox boots the sandbox's VM. It is idempotent: a sandbox already
@@ -51,8 +51,10 @@ func (w *WorkerService) ListRunningSandboxes(ctx context.Context) []string {
 	return ids
 }
 
-func (w *WorkerService) ExecInSandbox(sandboxID string, cmd *sandboxmgr.Command) (sandboxmgr.ExecResponse, error) {
-	resp, err := w.sandboxes.Exec(cmd)
+// ExecInSandbox runs a command in the sandbox's VM. ctx is the caller's: if it
+// ends (the client left, its deadline passed), the command is killed.
+func (w *WorkerService) ExecInSandbox(ctx context.Context, sandboxID string, cmd *sandboxmgr.Command) (sandboxmgr.ExecResponse, error) {
+	resp, err := w.sandboxes.Exec(ctx, cmd)
 	if err != nil {
 		return sandboxmgr.ExecResponse{}, fmt.Errorf("failed to exec in sandbox %s: %w", sandboxID, err)
 	}

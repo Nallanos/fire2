@@ -125,7 +125,7 @@ func (s *WorkerGRPCServer) ExecInSandbox(ctx context.Context, req *workerv1.Exec
 		SandboxID: req.GetSandboxId(),
 	}
 
-	ExecResp, err := s.service.ExecInSandbox(req.SandboxId, input)
+	ExecResp, err := s.service.ExecInSandbox(ctx, req.SandboxId, input)
 	if err != nil {
 		return nil, execError(req.GetSandboxId(), err)
 	}
@@ -150,6 +150,7 @@ func (s *WorkerGRPCServer) ExecInSandbox(ctx context.Context, req *workerv1.Exec
 //   - the agent could not be reached (Unavailable) or the command ran out of
 //     time (DeadlineExceeded): the code is kept, the message is ours, because
 //     the original names paths on this machine;
+//   - the caller left (Canceled): the command was killed, nothing to report;
 //   - anything else: Internal, and the details stay in the worker's log.
 func execError(sandboxID string, err error) error {
 	if errors.Is(err, sandboxmgr.ErrSandboxNotFound) || errors.Is(err, sandboxmgr.ErrSandboxNotRunning) {
@@ -169,6 +170,10 @@ func execError(sandboxID string, err error) error {
 		case codes.DeadlineExceeded:
 			slog.Warn("exec: command timed out", "sandbox_id", sandboxID, "err", err)
 			return status.Error(codes.DeadlineExceeded, "command timed out")
+		case codes.Canceled:
+			// The caller left, and the command was killed: not a failure.
+			slog.Info("exec: canceled by the caller", "sandbox_id", sandboxID)
+			return status.Error(codes.Canceled, "canceled")
 		}
 	}
 

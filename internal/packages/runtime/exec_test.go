@@ -6,8 +6,11 @@ import (
 	"io"
 	"net"
 	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -120,7 +123,7 @@ func execWithin(t *testing.T, c *Client, req ExecRequest) (ExecResponse, error) 
 	}
 	done := make(chan result, 1)
 	go func() {
-		res, err := c.Exec(req)
+		res, err := c.Exec(context.Background(), req)
 		done <- result{res, err}
 	}()
 	select {
@@ -206,7 +209,7 @@ func TestExecFailsWhenFirecrackerRefusesTheConnection(t *testing.T) {
 
 func TestExecRefusesAVMThatWasNeverSpawned(t *testing.T) {
 	c := &Client{sandboxId: "test", Dir: shortTempDir(t)}
-	if _, err := c.Exec(ExecRequest{Argv: []string{"true"}}); err == nil {
+	if _, err := c.Exec(context.Background(), ExecRequest{Argv: []string{"true"}}); err == nil {
 		t.Fatal("Exec on a client without a VM succeeded")
 	}
 }
@@ -289,5 +292,124 @@ func TestReadHandshakeStopsAtTheNewline(t *testing.T) {
 func TestReadHandshakeFailsWhenTheConnectionEndsFirst(t *testing.T) {
 	if line, err := readHandshake(strings.NewReader("OK 10")); err == nil {
 		t.Fatalf("got %q, nil; want an error", line)
+	}
+}
+
+// A caller that leaves ends the command in the VM, not only the wait for it.
+func TestExecKillsTheCommandWhenTheContextIsCanceled(t *testing.T) {
+	c := newFakeExecSocket(t, "OK 1073741824\n")
+	pidFile := filepath.Join(shortTempDir(t), "pid")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := c.Exec(ctx, ExecRequest{
+			Argv: []string{"sh", "-c", "echo $$ > " + pidFile + "; exec sleep 60"},
+			Cwd:  "/",
+		})
+		done <- err
+	}()
+
+	// Cancel once the command runs, so that it is the command that is killed.
+	var pid int
+	deadline := time.Now().Add(5 * time.Second)
+	for pid == 0 {
+		if raw, err := os.ReadFile(pidFile); err == nil {
+			pid, _ = strconv.Atoi(strings.TrimSpace(string(raw)))
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the command never started")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+
+	select {
+	case err := <-done:
+		if got := status.Code(err); got != codes.Canceled {
+			t.Errorf("Exec = %v (code %v), want Canceled", err, got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Exec did not return after its context was canceled")
+	}
+
+	// The agent reaps the process once it is killed: signal 0 finds nothing.
+	deadline = time.Now().Add(5 * time.Second)
+	for syscall.Kill(pid, 0) == nil {
+		if time.Now().After(deadline) {
+			syscall.Kill(pid, syscall.SIGKILL)
+			t.Fatalf("process %d still runs after the context was canceled", pid)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// Firecracker never answers (a frozen VM): the dialer gives up at the dial's
+// deadline instead of waiting for ever.
+func TestDialerGivesUpWhenFirecrackerNeverAnswers(t *testing.T) {
+	path := listenOnce(t, func(conn net.Conn) {
+		readHandshake(conn)
+		io.Copy(io.Discard, conn) // no answer; returns once the client closes
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		conn, err := dialer(ctx, path)
+		if err == nil {
+			conn.Close()
+		}
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("dialer succeeded without an answer")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("dialer is still waiting for Firecracker's answer, 5s after its deadline")
+	}
+}
+
+// The deadline is for the handshake only: once it is done the connection is
+// gRPC's, and a command that runs longer than the dial's deadline (20s in
+// gRPC) must not die of it.
+func TestDialerClearsItsDeadlineOnceTheHandshakeIsDone(t *testing.T) {
+	path := listenOnce(t, func(conn net.Conn) {
+		readHandshake(conn)
+		conn.Write([]byte("OK 1073741824\n"))
+		time.Sleep(600 * time.Millisecond) // longer than the dial's deadline
+		conn.Write([]byte("late"))
+		io.Copy(io.Discard, conn)
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+
+	conn, err := dialer(ctx, path)
+	if err != nil {
+		t.Fatalf("dialer: %v", err)
+	}
+	defer conn.Close()
+
+	// No SetReadDeadline here: it would replace the one the dialer may have left.
+	type read struct {
+		got []byte
+		err error
+	}
+	done := make(chan read, 1)
+	go func() {
+		got := make([]byte, 4)
+		_, err := io.ReadFull(conn, got)
+		done <- read{got, err}
+	}()
+	select {
+	case r := <-done:
+		if r.err != nil || string(r.got) != "late" {
+			t.Fatalf("read %q, %v; want %q: the connection kept the dial's deadline", r.got, r.err, "late")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("nothing read within 5s")
 	}
 }

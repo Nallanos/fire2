@@ -31,6 +31,7 @@ A Service reports a state only when it differs from the last one (diff-only). Th
 
 - **Ownership rule** — an ID in `services` or `deleting` owns its resources on disk; nothing else touches them. `Create` registers the ID (STARTING) *before* its Service touches the disk.
 - **Create** is idempotent; an ID in `deleting` gets `ErrBusy`; `len(services)+len(deleting) >= capacity` gets `ErrAtCapacity` (DEAD sandboxes count: they still hold a volume). Capacity 0 means not known yet, no limit.
+- **Exec** runs a command in a sandbox that is `RUNNING` (`ErrSandboxNotFound` if unknown, `ErrSandboxNotRunning` otherwise, DEAD included) with the caller's context: cancelling it kills the command in the VM. It reads the state under the lock, then runs the command **without** it, so a command of minutes stalls nothing else; `Exec` talks to the VM from the caller's goroutine, not through the Service.
 - **Remove** is the only path that drops a sandbox, DEAD ones included: a DEAD sandbox stays tracked (and reported) until the orchestrator's cleanup removes it. If the actor is already gone, the sandbox is reaped from disk.
 - **Recover** (once, at startup): every sandbox directory whose shim is alive is adopted (`Service.adopt`: no create, its exit watched as usual) in its current state; everything else is reaped. A shim whose VM already exited counts as gone (`shim.Attach` refuses it, see `internal/packages/shim/CLAUDE.md`): it is reaped, not adopted as DEAD, and the orchestrator fails it as lost in the first inventory.
 - **Run** (audit, every 30s):

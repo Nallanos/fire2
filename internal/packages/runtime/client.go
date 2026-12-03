@@ -228,7 +228,8 @@ func (c *Client) Done() <-chan struct{} {
 }
 
 func dialer(ctx context.Context, addr string) (net.Conn, error) {
-	conn, err := net.Dial("unix", addr)
+	var d net.Dialer
+	conn, err := d.DialContext(ctx, "unix", addr)
 	if err != nil {
 		return nil, fmt.Errorf("dial exec socket: %w", err)
 	}
@@ -237,6 +238,14 @@ func dialer(ctx context.Context, addr string) (net.Conn, error) {
 			conn.Close()
 		}
 	}()
+	// Firecracker answers once the guest has: a frozen VM leaves the handshake
+	// waiting for ever. It gets the dial's own deadline, then the connection is
+	// gRPC's, with its own.
+	if deadline, ok := ctx.Deadline(); ok {
+		if err = conn.SetDeadline(deadline); err != nil {
+			return nil, fmt.Errorf("set exec socket deadline: %w", err)
+		}
+	}
 	_, err = fmt.Fprintf(conn, "CONNECT %d\n", execSocketPort)
 	if err != nil {
 		return nil, fmt.Errorf("write exec socket handshake: %w", err)
@@ -249,10 +258,15 @@ func dialer(ctx context.Context, addr string) (net.Conn, error) {
 		conn.Close()
 		return nil, fmt.Errorf("exec socket: %s", strings.TrimSpace(line))
 	}
+	if err = conn.SetDeadline(time.Time{}); err != nil {
+		return nil, fmt.Errorf("clear exec socket deadline: %w", err)
+	}
 	return conn, nil
 }
 
-func (c *Client) Exec(req ExecRequest) (ExecResponse, error) {
+// Exec runs a command in the VM and returns once it ended. It stops with ctx:
+// the command is killed in the VM, and execTimeout bounds it whatever ctx says.
+func (c *Client) Exec(ctx context.Context, req ExecRequest) (ExecResponse, error) {
 	if c.handle == nil {
 		return ExecResponse{}, fmt.Errorf("vm not spawned")
 	}
@@ -265,7 +279,7 @@ func (c *Client) Exec(req ExecRequest) (ExecResponse, error) {
 	}
 	defer conn.Close()
 	client := agentv1.NewAgentServiceClient(conn)
-	ctx, cancel := context.WithTimeout(context.Background(), execTimeout)
+	ctx, cancel := context.WithTimeout(ctx, execTimeout)
 	defer cancel()
 	stream, err := client.Exec(ctx)
 	if err != nil {

@@ -3,6 +3,8 @@ package sandboxmgr
 import (
 	"context"
 	"errors"
+	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -20,6 +22,13 @@ type fakeVM struct {
 	createErr error
 	gate      chan struct{} // Create blocks until closed, if set
 	exit      chan error    // Wait returns what is sent here
+
+	execResp    ExecResponse
+	execErr     error
+	execGate    chan struct{}   // Exec blocks until closed, if set
+	execEntered chan struct{}   // Exec signals here when it is called, if set
+	execGot     []*Command      // the commands Exec received
+	execCtx     context.Context // the context of the last Exec
 }
 
 func (f *fakeVM) Create(context.Context) error {
@@ -61,9 +70,30 @@ func (f *fakeVM) Cleanup() error {
 	return nil
 }
 
-// Exec is not simulated: no test runs a command in a fake VM yet.
-func (f *fakeVM) Exec(*Command) (ExecResponse, error) {
-	return ExecResponse{}, nil
+// Exec answers with execResp and execErr, after execGate if set.
+func (f *fakeVM) Exec(ctx context.Context, cmd *Command) (ExecResponse, error) {
+	f.mu.Lock()
+	f.execGot = append(f.execGot, cmd)
+	f.execCtx = ctx
+	resp, err, gate, entered := f.execResp, f.execErr, f.execGate, f.execEntered
+	f.mu.Unlock()
+	if entered != nil {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+	}
+	if gate != nil {
+		<-gate
+	}
+	return resp, err
+}
+
+// execCalls returns the commands the VM received.
+func (f *fakeVM) execCalls() []*Command {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]*Command(nil), f.execGot...)
 }
 
 func (f *fakeVM) set(fn func(*fakeVM)) {
@@ -530,5 +560,174 @@ func TestRecoveredSandboxesAreTracked(t *testing.T) {
 	}
 	if err := h.m.Create(CreateInput{ID: "6f1c2a52-58a4-4f4e-9a5f-0d1d2f6b7c07"}); !errors.Is(err, ErrAtCapacity) {
 		t.Fatalf("Create = %v, want ErrAtCapacity", err)
+	}
+}
+
+// runningSandbox creates sbx on a VM that answers Exec with resp and err, and
+// waits until the manager has seen it RUNNING: only then does it take commands.
+func runningSandbox(t *testing.T, resp ExecResponse, err error) *harness {
+	t.Helper()
+	h := newHarness(t, func(string) *fakeVM {
+		return &fakeVM{state: StateRunning, exit: make(chan error, 1), execResp: resp, execErr: err}
+	})
+	if err := h.m.Create(CreateInput{ID: sbx}); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if ev := nextEvent(t, h.m); ev.State != StateRunning {
+		t.Fatalf("event = %+v, want RUNNING", ev)
+	}
+	return h
+}
+
+func TestExecRunsTheCommandInTheVM(t *testing.T) {
+	want := ExecResponse{ExitCode: 3, Stdout: []byte("out"), Stderr: []byte("err")}
+	h := runningSandbox(t, want, nil)
+
+	cmd := &Command{SandboxID: sbx, Argv: []string{"echo", "hi"}, Env: map[string]string{"A": "b"}, Cwd: "/tmp"}
+	got, err := h.m.Exec(context.Background(), cmd)
+	if err != nil {
+		t.Fatalf("Exec: %v", err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("Exec = %+v, want %+v", got, want)
+	}
+	calls := h.vm(sbx).execCalls()
+	if len(calls) != 1 || !reflect.DeepEqual(calls[0], cmd) {
+		t.Errorf("the VM received %+v, want [%+v]", calls, cmd)
+	}
+}
+
+func TestExecUnknownSandbox(t *testing.T) {
+	h := newHarness(t, runningVM)
+	_, err := h.m.Exec(context.Background(), &Command{SandboxID: sbx, Argv: []string{"true"}})
+	if !errors.Is(err, ErrSandboxNotFound) {
+		t.Fatalf("Exec = %v, want ErrSandboxNotFound", err)
+	}
+}
+
+// A sandbox whose VM is still booting is tracked, but takes no command yet.
+// Create is slow here (gate): the manager sees STARTING.
+func TestExecRefusesASandboxThatIsStillStarting(t *testing.T) {
+	gate := make(chan struct{})
+	var once sync.Once
+	release := func() { once.Do(func() { close(gate) }) }
+	t.Cleanup(release)
+	h := newHarness(t, func(string) *fakeVM {
+		return &fakeVM{state: StateRunning, gate: gate, exit: make(chan error, 1)}
+	})
+
+	created := make(chan error, 1)
+	go func() { created <- h.m.Create(CreateInput{ID: sbx}) }()
+	deadline := time.Now().Add(time.Second)
+	for h.vm(sbx) == nil {
+		if time.Now().After(deadline) {
+			t.Fatal("Create never reached the VM")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	_, err := h.m.Exec(context.Background(), &Command{SandboxID: sbx, Argv: []string{"true"}})
+	if !errors.Is(err, ErrSandboxNotRunning) {
+		t.Fatalf("Exec = %v, want ErrSandboxNotRunning", err)
+	}
+	if calls := h.vm(sbx).execCalls(); len(calls) != 0 {
+		t.Errorf("the VM received %d command(s) while starting", len(calls))
+	}
+
+	release()
+	if err := <-created; err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+}
+
+// DEAD is final and the sandbox stays tracked: it must answer "not running",
+// not "not found", and never reach the VM.
+func TestExecRefusesADeadSandbox(t *testing.T) {
+	h := runningSandbox(t, ExecResponse{}, nil)
+	h.vm(sbx).exit <- errors.New("signal: killed")
+	if ev := nextEvent(t, h.m); ev.State != StateDead {
+		t.Fatalf("event = %+v, want DEAD", ev)
+	}
+
+	_, err := h.m.Exec(context.Background(), &Command{SandboxID: sbx, Argv: []string{"true"}})
+	if !errors.Is(err, ErrSandboxNotRunning) {
+		t.Fatalf("Exec = %v, want ErrSandboxNotRunning", err)
+	}
+	if calls := h.vm(sbx).execCalls(); len(calls) != 0 {
+		t.Errorf("the VM received %d command(s) once dead", len(calls))
+	}
+}
+
+// What the VM fails with reaches the caller, with the sandbox it happened to.
+func TestExecReturnsTheVMsErrorWithTheSandboxID(t *testing.T) {
+	boom := errors.New("agent unreachable")
+	h := runningSandbox(t, ExecResponse{ExitCode: 7, Stdout: []byte("partial")}, boom)
+
+	got, err := h.m.Exec(context.Background(), &Command{SandboxID: sbx, Argv: []string{"true"}})
+	if !errors.Is(err, boom) {
+		t.Fatalf("Exec = %v, want it to wrap %v", err, boom)
+	}
+	if !strings.Contains(err.Error(), sbx) {
+		t.Errorf("error %q does not name the sandbox", err)
+	}
+	if !reflect.DeepEqual(got, ExecResponse{}) {
+		t.Errorf("response = %+v on error, want the zero value", got)
+	}
+}
+
+// A command can run for minutes: while it does, the manager must keep serving
+// everything else, so Exec must not hold the manager's lock around it.
+func TestExecDoesNotHoldTheManagerLockWhileTheCommandRuns(t *testing.T) {
+	h := runningSandbox(t, ExecResponse{}, nil)
+	release := make(chan struct{})
+	var once sync.Once
+	t.Cleanup(func() { once.Do(func() { close(release) }) })
+	entered := make(chan struct{}, 1)
+	h.vm(sbx).set(func(f *fakeVM) { f.execGate, f.execEntered = release, entered })
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := h.m.Exec(context.Background(), &Command{SandboxID: sbx, Argv: []string{"sleep", "60"}})
+		done <- err
+	}()
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("Exec never reached the VM")
+	}
+
+	served := make(chan struct{})
+	go func() {
+		h.m.Snapshot()
+		close(served)
+	}()
+	select {
+	case <-served:
+	case <-time.After(time.Second):
+		t.Fatal("Snapshot blocked while a command runs: Exec holds the manager's lock")
+	}
+
+	once.Do(func() { close(release) })
+	if err := <-done; err != nil {
+		t.Fatalf("Exec: %v", err)
+	}
+}
+
+// The caller's context reaches the VM, so that a caller who leaves can stop the
+// command.
+func TestExecPassesTheCallersContextToTheVM(t *testing.T) {
+	h := runningSandbox(t, ExecResponse{}, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	if _, err := h.m.Exec(ctx, &Command{SandboxID: sbx, Argv: []string{"true"}}); err != nil {
+		t.Fatalf("Exec: %v", err)
+	}
+	v := h.vm(sbx)
+	v.mu.Lock()
+	got := v.execCtx
+	v.mu.Unlock()
+	if got != ctx {
+		t.Fatalf("the VM got context %v, want the caller's %v", got, ctx)
 	}
 }

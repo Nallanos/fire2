@@ -153,10 +153,11 @@ type execManager struct {
 	resp sandboxmgr.ExecResponse
 	err  error
 	got  *sandboxmgr.Command
+	ctx  context.Context
 }
 
-func (m *execManager) Exec(cmd *sandboxmgr.Command) (sandboxmgr.ExecResponse, error) {
-	m.got = cmd
+func (m *execManager) Exec(ctx context.Context, cmd *sandboxmgr.Command) (sandboxmgr.ExecResponse, error) {
+	m.got, m.ctx = cmd, ctx
 	return m.resp, m.err
 }
 
@@ -228,6 +229,10 @@ func TestGRPCExecInSandboxMapsErrorsToCodes(t *testing.T) {
 			wantCode: codes.Internal,
 			hideMsg:  "/var/lib/fire",
 		},
+		"the caller left": {
+			err:      fmt.Errorf("recv exec output: %w", status.Error(codes.Canceled, "context canceled")),
+			wantCode: codes.Canceled,
+		},
 		"the agent failed itself": {
 			err:      fmt.Errorf("recv exec output: %w", status.Error(codes.Internal, "pipe: too many open files")),
 			wantCode: codes.Internal,
@@ -266,5 +271,21 @@ func TestGRPCExecInSandboxRefusesAnIDThatIsNotASandboxID(t *testing.T) {
 	}
 	if mgr.got != nil {
 		t.Errorf("the manager was called for an ID that is not a sandbox ID: %+v", mgr.got)
+	}
+}
+
+// The request's context reaches the sandbox manager: a client that leaves kills
+// the command.
+func TestGRPCExecInSandboxPassesTheRequestContext(t *testing.T) {
+	mgr := &execManager{}
+	srv := NewWorkerGRPCServer(NewWorkerService(&heartbeatClientStub{}, mgr))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	if _, err := srv.ExecInSandbox(ctx, &workerv1.ExecInSandboxRequest{SandboxId: execSandboxID, Argv: []string{"true"}}); err != nil {
+		t.Fatalf("ExecInSandbox: %v", err)
+	}
+	if mgr.ctx != ctx {
+		t.Errorf("the manager got context %v, want the request's %v", mgr.ctx, ctx)
 	}
 }

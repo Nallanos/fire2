@@ -24,8 +24,8 @@ type vm interface {
 	// State samples the VM's state. An error means it could not be queried.
 	State(ctx context.Context) (State, error)
 
-	// Exec executes a command in the VM. It is a no-op if the VM is not running.
-	Exec(cmd *Command) (ExecResponse, error)
+	// Exec runs a command in the VM and returns once it ended. ctx cancels it.
+	Exec(ctx context.Context, cmd *Command) (ExecResponse, error)
 
 	// Cleanup releases the VM's resources on disk. Call it after Stop.
 	Cleanup() error
@@ -175,14 +175,14 @@ func (f *firecrackerVM) Create(ctx context.Context) error {
 	}
 	return waitRunning(ctx, f.client.State, f.client.Done(), bootTimeout, bootPoll)
 }
-func (f *firecrackerVM) Exec(cmd *Command) (ExecResponse, error) {
+func (f *firecrackerVM) Exec(ctx context.Context, cmd *Command) (ExecResponse, error) {
 	execReq := runtimeClient.ExecRequest{
 		Argv: cmd.Argv,
 		Cwd:  cmd.Cwd,
 		Env:  cmd.Env,
 	}
 
-	resp, err := f.client.Exec(execReq)
+	resp, err := f.client.Exec(ctx, execReq)
 	if err != nil {
 		return ExecResponse{}, fmt.Errorf("exec command: %w", err)
 	}

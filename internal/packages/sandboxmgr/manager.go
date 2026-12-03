@@ -258,7 +258,10 @@ func (m *Manager) emit(sandboxID string, st State) {
 	}
 }
 
-func (m *Manager) Exec(cmd *Command) (ExecResponse, error) {
+// Exec runs a command in a RUNNING sandbox and returns once it ended. ctx cancels
+// it: the command is killed in the VM. The manager's lock is not held while it
+// runs.
+func (m *Manager) Exec(ctx context.Context, cmd *Command) (ExecResponse, error) {
 	m.mu.Lock()
 	e, ok := m.services[cmd.SandboxID]
 	if !ok {
@@ -270,7 +273,7 @@ func (m *Manager) Exec(cmd *Command) (ExecResponse, error) {
 		return ExecResponse{}, fmt.Errorf("%w: %s", ErrSandboxNotRunning, cmd.SandboxID)
 	}
 	m.mu.Unlock()
-	resp, err := e.svc.vm.Exec(cmd)
+	resp, err := e.svc.vm.Exec(ctx, cmd)
 	if err != nil {
 		return ExecResponse{}, fmt.Errorf("%w: %s", err, cmd.SandboxID)
 	}
