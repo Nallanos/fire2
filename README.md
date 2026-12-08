@@ -149,6 +149,10 @@ Firecracker's Ubuntu 24.04 one), without root and without mounting anything:
 make rootfs ROOTFS_BASE=~/ubuntu-24.04.ext4   # -> dist/rootfs.ext4
 ```
 
+The script also removes what must not be shared by every VM or published with the image: the
+base's SSH host keys and `/root/.ssh/authorized_keys` (blocks zeroed, then checked in the
+image's raw bytes). Do not bake a secret into a base image.
+
 Host `dist/rootfs.ext4` where `firecracker_rootfs_url` points. `make firecracker-smoke` boots a
 VM from the images on a worker and runs a command in it, which fails if the agent is missing.
 

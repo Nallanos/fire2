@@ -50,7 +50,8 @@ func run() error {
 		}
 	}
 
-	sandboxID := "smoke-" + uuid.NewString()
+	// A sandbox ID is a UUID, nothing else: runtime.NewClient refuses the rest.
+	sandboxID := uuid.NewString()
 	thinPoolConf := os.Getenv("FIRE2_THINPOOL_CONF")
 	if thinPoolConf == "" {
 		thinPoolConf = thin.DefaultConfPath

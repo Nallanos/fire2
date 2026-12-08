@@ -5,6 +5,10 @@
 #   fire2-agent.service          its systemd unit, enabled for multi-user.target
 #   /home/user                   the directory the agent runs commands in by default
 #
+# and without what must not be shared by every VM, or leave the machine that
+# built the base image: its SSH host keys (a VM would impersonate all the others)
+# and root's authorized_keys (the builder's key).
+#
 # It needs no root and mounts nothing: it edits the copy with debugfs, as root
 # of the image. BASE is not touched.
 #
@@ -32,6 +36,15 @@ if ! file -L "$agent" | grep -q 'statically linked'; then
 	exit 1
 fi
 
+# Per-image secrets of the base: removed, never regenerated here (an image holding
+# keys is an image every VM shares them from).
+secrets=(
+	/etc/ssh/ssh_host_ecdsa_key /etc/ssh/ssh_host_ecdsa_key.pub
+	/etc/ssh/ssh_host_ed25519_key /etc/ssh/ssh_host_ed25519_key.pub
+	/etc/ssh/ssh_host_rsa_key /etc/ssh/ssh_host_rsa_key.pub
+	/root/.ssh/authorized_keys
+)
+
 tmp=$(mktemp "$out.XXXXXX")
 trap 'rm -f "$tmp" "$tmp.cmds" "$tmp.log"' EXIT
 cp --sparse=always "$base" "$tmp"
@@ -43,6 +56,12 @@ cp --sparse=always "$base" "$tmp"
 {
 	for dir in /etc/systemd/system/multi-user.target.wants /home/user; do
 		debugfs -R "stat $dir" "$tmp" 2>/dev/null | grep -q 'Type: directory' || echo "mkdir $dir"
+	done
+	# rm frees a file's blocks without erasing them: zero the first block first (all
+	# of these files fit in one), or the image would still hold the secret.
+	for f in "${secrets[@]}"; do
+		echo "zap_block -f $f 0"
+		echo "rm $f"
 	done
 	cat <<CMDS
 rm /usr/local/bin/fire2-agent
@@ -70,6 +89,14 @@ debugfs -R "cat /etc/systemd/system/fire2-agent.service" "$tmp" 2>/dev/null | cm
 debugfs -R "stat /etc/systemd/system/multi-user.target.wants/fire2-agent.service" "$tmp" 2>/dev/null | grep -q 'Type: symlink' || fail "the unit is not enabled"
 debugfs -R "stat /home/user" "$tmp" 2>/dev/null | grep -q 'Type: directory' || fail "/home/user is missing"
 debugfs -R "stat /usr/local/bin/fire2-agent" "$tmp" 2>/dev/null | grep -q 'User:     0   Group:     0' || fail "the agent is not owned by root"
+for f in "${secrets[@]}"; do
+	# debugfs answers "File not found" with a success status: look for an inode.
+	! debugfs -R "stat $f" "$tmp" 2>/dev/null | grep -q 'Type:' || fail "$f is still in the image"
+	# Gone from the filesystem is not gone from the image: look for what the base
+	# held, in the blocks too. (Its longest line; a base without the file has none.)
+	secret=$(debugfs -R "cat $f" "$base" 2>/dev/null | awk 'length($0) > length(m) { m = $0 } END { print m }')
+	[[ -z $secret ]] || ! grep -a -q -F -- "$secret" "$tmp" || fail "the content of $f is still in the image's blocks"
+done
 
 # A broken filesystem would only show up when a VM boots from it.
 e2fsck -fn "$tmp" >"$tmp.log" 2>&1 || fail "e2fsck found errors in the new image"
