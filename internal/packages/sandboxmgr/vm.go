@@ -41,6 +41,16 @@ type vmAttacher func(sandboxID string) (vm, error)
 
 const defaultBootArgs = "console=ttyS0 reboot=k panic=1 pci=off"
 
+// agentInitArgs makes the kernel run the agent as init (PID 1) instead of
+// systemd: see cmd/agent/init.go.
+const agentInitArgs = "init=/usr/local/bin/fire2-agent"
+
+// Values of FIRECRACKER_INIT.
+const (
+	initSystemd = "systemd"
+	initAgent   = "agent"
+)
+
 const (
 	// bootTimeout bounds how long a new VM may take to report Running.
 	// Without it, a VM stuck booting would block its actor, and with it
@@ -57,10 +67,11 @@ type Config struct {
 	BaseDir         string // per-sandbox directories; locked by one worker
 	ShimPath        string // fire2-shim binary, one per VM
 	FirecrackerPath string // firecracker binary, run by the shim
+	Init            string // "systemd" (or empty: the image's init) or "agent" (the agent is PID 1)
 }
 
 // ConfigFromEnv reads FIRECRACKER_IMAGE_DIR, FIRE2_THINPOOL_CONF,
-// FIRE2_SHIM_PATH, FIRECRACKER_BIN and the sandbox base dir once. Missing
+// FIRE2_SHIM_PATH, FIRECRACKER_BIN, FIRECRACKER_INIT and the sandbox base dir once. Missing
 // values are reported when a sandbox is created, so a worker without
 // Firecracker can still start (local dev).
 func ConfigFromEnv() Config {
@@ -70,6 +81,7 @@ func ConfigFromEnv() Config {
 		BaseDir:         runtimeClient.SandboxBaseDir(),
 		ShimPath:        envOr("FIRE2_SHIM_PATH", "/opt/fire2/fire2-shim"),
 		FirecrackerPath: envOr("FIRECRACKER_BIN", "/usr/local/bin/firecracker"),
+		Init:            envOr("FIRECRACKER_INIT", initSystemd),
 	}
 }
 
@@ -78,6 +90,18 @@ func envOr(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+// bootArgs is the kernel command line of a sandbox. An unknown FIRECRACKER_INIT
+// is reported when a sandbox is created, like the other settings.
+func (c Config) bootArgs() (string, error) {
+	switch c.Init {
+	case "", initSystemd:
+		return defaultBootArgs, nil
+	case initAgent:
+		return defaultBootArgs + " " + agentInitArgs, nil
+	}
+	return "", fmt.Errorf("FIRECRACKER_INIT=%q: want %q or %q", c.Init, initSystemd, initAgent)
 }
 
 func (c Config) kernelPath() (string, error) {
@@ -111,6 +135,9 @@ func (c Config) RemoveVolume(sandboxID string) error {
 func (c Config) newFirecrackerVM(in CreateInput) (vm, error) {
 	kernelPath, err := c.kernelPath()
 	if err != nil {
+		return nil, err
+	}
+	if _, err := c.bootArgs(); err != nil {
 		return nil, err
 	}
 	// Creates the sandbox directory: it must exist before the volume (see
@@ -158,6 +185,10 @@ func (f *firecrackerVM) Create(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	bootArgs, err := f.cfg.bootArgs()
+	if err != nil {
+		return err
+	}
 	rootDrive, err := pool.CreateVolume(f.in.ID)
 	if err != nil {
 		return err
@@ -169,7 +200,7 @@ func (f *firecrackerVM) Create(ctx context.Context) error {
 		RootDrivePath:   rootDrive,
 		VcpuCount:       f.in.VcpuCount,
 		MemSizeMib:      f.in.MemSizeMib,
-		BootArgs:        defaultBootArgs,
+		BootArgs:        bootArgs,
 	}); err != nil {
 		return err
 	}
