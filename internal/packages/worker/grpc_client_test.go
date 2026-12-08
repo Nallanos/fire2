@@ -2,9 +2,12 @@ package worker
 
 import (
 	"context"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"testing"
 
 	"google.golang.org/grpc/codes"
@@ -140,5 +143,149 @@ func TestGRPCRefusesASandboxLargerThanASlot(t *testing.T) {
 
 	if _, err := srv.CreateSandbox(context.Background(), &workerv1.CreateSandboxRequest{Id: id, VcpuCount: SandboxVcpu, MemSizeMib: SandboxMemMiB}); err != nil {
 		t.Errorf("a sandbox of exactly one slot: CreateSandbox = %v, want it accepted", err)
+	}
+}
+
+// execManager answers every Exec with what it is given, and keeps the command
+// it received.
+type execManager struct {
+	sandboxManagerStub
+	resp sandboxmgr.ExecResponse
+	err  error
+	got  *sandboxmgr.Command
+	ctx  context.Context
+}
+
+func (m *execManager) Exec(ctx context.Context, cmd *sandboxmgr.Command) (sandboxmgr.ExecResponse, error) {
+	m.got, m.ctx = cmd, ctx
+	return m.resp, m.err
+}
+
+const execSandboxID = "6f1c2a52-58a4-4f4e-9a5f-0d1d2f6b7c01"
+
+func TestGRPCExecInSandboxPassesTheCommandAndTheResult(t *testing.T) {
+	mgr := &execManager{resp: sandboxmgr.ExecResponse{ExitCode: 3, Stdout: []byte("out\n"), Stderr: []byte("err\n")}}
+	srv := NewWorkerGRPCServer(NewWorkerService(&heartbeatClientStub{}, mgr))
+
+	resp, err := srv.ExecInSandbox(context.Background(), &workerv1.ExecInSandboxRequest{
+		SandboxId: execSandboxID,
+		Argv:      []string{"sh", "-c", "exit 3"},
+		Env:       map[string]string{"A": "b"},
+		Cwd:       "/tmp",
+	})
+	if err != nil {
+		t.Fatalf("ExecInSandbox: %v", err)
+	}
+	if resp.GetExitCode() != 3 || string(resp.GetStdout()) != "out\n" || string(resp.GetStderr()) != "err\n" {
+		t.Errorf("response = %v, want exit 3, stdout %q, stderr %q", resp, "out\n", "err\n")
+	}
+	want := &sandboxmgr.Command{
+		Argv:      []string{"sh", "-c", "exit 3"},
+		Env:       map[string]string{"A": "b"},
+		Cwd:       "/tmp",
+		SandboxID: execSandboxID,
+	}
+	if !reflect.DeepEqual(mgr.got, want) {
+		t.Errorf("the manager got %+v, want %+v", mgr.got, want)
+	}
+}
+
+// What an exec failed with decides the gRPC code the orchestrator sees. The
+// runtime wraps the agent's own status, as it does here.
+func TestGRPCExecInSandboxMapsErrorsToCodes(t *testing.T) {
+	agentRefusal := status.Error(codes.InvalidArgument, `exec: "nope": executable file not found in $PATH`)
+	agentDown := status.Error(codes.Unavailable, "connection error: dial unix /var/lib/fire/abc/exec.sock: connect: no such file or directory")
+
+	for name, tc := range map[string]struct {
+		err      error
+		wantCode codes.Code
+		wantMsg  string // exact message, if set
+		hideMsg  string // text that must not reach the caller, if set
+	}{
+		"sandbox unknown to the worker": {
+			err:      fmt.Errorf("%w: %s", sandboxmgr.ErrSandboxNotFound, execSandboxID),
+			wantCode: codes.NotFound,
+		},
+		"sandbox not running": {
+			err:      fmt.Errorf("%w: %s", sandboxmgr.ErrSandboxNotRunning, execSandboxID),
+			wantCode: codes.FailedPrecondition,
+		},
+		"request refused by the agent": {
+			err:      fmt.Errorf("recv exec output: %w", agentRefusal),
+			wantCode: codes.InvalidArgument,
+			wantMsg:  `exec: "nope": executable file not found in $PATH`, // the agent's words, without our layers
+		},
+		"agent unreachable": {
+			err:      fmt.Errorf("exec failed: %w", agentDown),
+			wantCode: codes.Unavailable,
+			hideMsg:  "/var/lib/fire",
+		},
+		"command out of time": {
+			err:      fmt.Errorf("recv exec output: %w", status.Error(codes.DeadlineExceeded, "context deadline exceeded")),
+			wantCode: codes.DeadlineExceeded,
+		},
+		"anything else": {
+			err:      fmt.Errorf("stream closed without exit code, see /var/lib/fire/abc"),
+			wantCode: codes.Internal,
+			hideMsg:  "/var/lib/fire",
+		},
+		"the caller left": {
+			err:      fmt.Errorf("recv exec output: %w", status.Error(codes.Canceled, "context canceled")),
+			wantCode: codes.Canceled,
+		},
+		"the agent failed itself": {
+			err:      fmt.Errorf("recv exec output: %w", status.Error(codes.Internal, "pipe: too many open files")),
+			wantCode: codes.Internal,
+			hideMsg:  "too many open files",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := NewWorkerGRPCServer(NewWorkerService(&heartbeatClientStub{}, &execManager{err: tc.err}))
+			_, err := srv.ExecInSandbox(context.Background(), &workerv1.ExecInSandboxRequest{
+				SandboxId: execSandboxID,
+				Argv:      []string{"true"},
+			})
+			if got := status.Code(err); got != tc.wantCode {
+				t.Fatalf("code = %v (%v), want %v", got, err, tc.wantCode)
+			}
+			msg := status.Convert(err).Message()
+			if tc.wantMsg != "" && msg != tc.wantMsg {
+				t.Errorf("message = %q, want %q", msg, tc.wantMsg)
+			}
+			if tc.hideMsg != "" && strings.Contains(msg, tc.hideMsg) {
+				t.Errorf("message %q leaks %q to the caller", msg, tc.hideMsg)
+			}
+		})
+	}
+}
+
+// A sandbox ID that is not a UUID is turned away before the manager is called.
+func TestGRPCExecInSandboxRefusesAnIDThatIsNotASandboxID(t *testing.T) {
+	mgr := &execManager{}
+	srv := NewWorkerGRPCServer(NewWorkerService(&heartbeatClientStub{}, mgr))
+	for _, id := range notSandboxIDs {
+		_, err := srv.ExecInSandbox(context.Background(), &workerv1.ExecInSandboxRequest{SandboxId: id, Argv: []string{"true"}})
+		if status.Code(err) != codes.InvalidArgument {
+			t.Errorf("ExecInSandbox(%q) = %v, want InvalidArgument", id, err)
+		}
+	}
+	if mgr.got != nil {
+		t.Errorf("the manager was called for an ID that is not a sandbox ID: %+v", mgr.got)
+	}
+}
+
+// The request's context reaches the sandbox manager: a client that leaves kills
+// the command.
+func TestGRPCExecInSandboxPassesTheRequestContext(t *testing.T) {
+	mgr := &execManager{}
+	srv := NewWorkerGRPCServer(NewWorkerService(&heartbeatClientStub{}, mgr))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	if _, err := srv.ExecInSandbox(ctx, &workerv1.ExecInSandboxRequest{SandboxId: execSandboxID, Argv: []string{"true"}}); err != nil {
+		t.Fatalf("ExecInSandbox: %v", err)
+	}
+	if mgr.ctx != ctx {
+		t.Errorf("the manager got context %v, want the request's %v", mgr.ctx, ctx)
 	}
 }

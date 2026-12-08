@@ -3,6 +3,7 @@
 package divergence
 
 import (
+	"context"
 	"fmt"
 	"maps"
 	"slices"
@@ -119,6 +120,11 @@ func (f *FakeVMs) Events() <-chan sandboxmgr.StateChange {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.events
+}
+
+// Exec is not simulated: no divergence scenario runs commands in a VM.
+func (f *FakeVMs) Exec(context.Context, *sandboxmgr.Command) (sandboxmgr.ExecResponse, error) {
+	return sandboxmgr.ExecResponse{}, nil
 }
 
 // emit never blocks. The caller holds f.mu.

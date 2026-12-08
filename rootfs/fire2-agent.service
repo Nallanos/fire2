@@ -1,0 +1,12 @@
+[Unit]
+Description=fire2 agent: runs, inside the sandbox, the commands the host sends over vsock
+After=local-fs.target
+
+[Service]
+ExecStart=/usr/local/bin/fire2-agent
+# The agent is how the host reaches the sandbox: if it dies, it comes back.
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=multi-user.target

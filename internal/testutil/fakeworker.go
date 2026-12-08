@@ -10,6 +10,7 @@ import (
 	workerv1 "github/nallanos/fire2/gen/worker/v1"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
 
@@ -36,6 +37,10 @@ type FakeWorkerServer struct {
 
 	// InfoResponse is returned from GetWorkerInfo; defaults to a healthy worker with capacity 10.
 	InfoResponse *workerv1.GetWorkerInfoResponse
+
+	// ExecFunc answers every ExecInSandbox call; nil means Unimplemented. Set
+	// it before StartServer: it is read without a lock.
+	ExecFunc func(*workerv1.ExecInSandboxRequest) (*workerv1.ExecInSandboxResponse, error)
 }
 
 // NewFakeWorkerServer creates a fake server with the given CPU/mem usage reported.
@@ -78,6 +83,13 @@ func (f *FakeWorkerServer) CreateSandbox(ctx context.Context, req *workerv1.Crea
 		return nil, f.CreateError
 	}
 	return &workerv1.CreateSandboxResponse{}, nil
+}
+
+func (f *FakeWorkerServer) ExecInSandbox(_ context.Context, req *workerv1.ExecInSandboxRequest) (*workerv1.ExecInSandboxResponse, error) {
+	if f.ExecFunc == nil {
+		return nil, status.Error(codes.Unimplemented, "ExecInSandbox: no ExecFunc set on the fake worker")
+	}
+	return f.ExecFunc(req)
 }
 
 func (f *FakeWorkerServer) GetWorkerInfo(_ context.Context, _ *workerv1.GetWorkerInfoRequest) (*workerv1.GetWorkerInfoResponse, error) {

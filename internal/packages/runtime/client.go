@@ -3,13 +3,21 @@ package runtime
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
+	agentv1 "github/nallanos/fire2/gen/agent/v1"
 	"github/nallanos/fire2/internal/packages/shim"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 )
 
 // stopGrace is how long Stop lets the shim stop the VM gracefully before
@@ -40,8 +48,27 @@ type SpawnRequest struct {
 	BootArgs   string
 }
 
-const sandboxDirEnv = "FIRECRACKER_SANDBOX_DIR"
-const defaultSandboxBaseDir = "/tmp"
+// ExecRequest describes a command to run inside the VM.
+type ExecRequest struct {
+	Argv []string
+	Cwd  string
+	Env  map[string]string
+}
+
+type ExecResponse struct {
+	ExitCode int32
+	Stdout   []byte
+	Stderr   []byte
+}
+
+const (
+	sandboxDirEnv         = "FIRECRACKER_SANDBOX_DIR"
+	defaultSandboxBaseDir = "/tmp"
+	execSocketName        = "exec.sock"
+	execSocketPort        = 1024
+	guestCID              = 3
+	execTimeout           = 4 * 60 * time.Second
+)
 
 // SandboxBaseDir returns the directory under which every sandbox gets its
 // own subdirectory (sockets, vm.json, logs). Configurable via
@@ -54,9 +81,7 @@ func SandboxBaseDir() string {
 	return defaultSandboxBaseDir
 }
 
-// NewClient creates the sandbox's directory, for a VM about to be spawned. The
-// ID must be a sandbox ID (a UUID): it names a directory the worker later
-// removes recursively, as root.
+// NewClient creates the sandbox's directory, for a VM about to be spawned.
 func NewClient(sandboxId string) (*Client, error) {
 	if err := CheckSandboxID(sandboxId); err != nil {
 		return nil, err
@@ -69,8 +94,7 @@ func NewClient(sandboxId string) (*Client, error) {
 }
 
 // Attach reconnects to the VM a previous worker process left running. It
-// fails with shim.ErrShimGone if the sandbox has no live shim, and with
-// ErrInvalidSandboxID if the ID is not a sandbox ID.
+// fails with shim.ErrShimGone if the sandbox has no live shim.
 func Attach(sandboxId string) (*Client, error) {
 	if err := CheckSandboxID(sandboxId); err != nil {
 		return nil, err
@@ -109,11 +133,12 @@ func (c *Client) Spawn(req SpawnRequest) error {
 	return nil
 }
 
-// vmConfig is Firecracker's --config-file format.
-type vmConfig struct {
+// VMConfig is Firecracker's --config-file format.
+type VMConfig struct {
 	BootSource    bootSource    `json:"boot-source"`
 	Drives        []drive       `json:"drives"`
 	MachineConfig machineConfig `json:"machine-config"`
+	VSock         vsock         `json:"vsock"`
 }
 
 type bootSource struct {
@@ -133,8 +158,13 @@ type machineConfig struct {
 	MemSizeMib int32 `json:"mem_size_mib"`
 }
 
+type vsock struct {
+	UDSPath  string `json:"uds_path"`
+	GuestCID uint32 `json:"guest_cid"`
+}
+
 func writeVMConfig(path string, req SpawnRequest) error {
-	raw, err := json.MarshalIndent(vmConfig{
+	raw, err := json.MarshalIndent(VMConfig{
 		BootSource: bootSource{KernelImagePath: req.KernelPath, BootArgs: req.BootArgs},
 		Drives: []drive{{
 			DriveID:      "rootfs",
@@ -142,6 +172,7 @@ func writeVMConfig(path string, req SpawnRequest) error {
 			IsRootDevice: true,
 		}},
 		MachineConfig: machineConfig{VcpuCount: req.VcpuCount, MemSizeMib: req.MemSizeMib},
+		VSock:         vsock{UDSPath: shim.Path(filepath.Dir(path), execSocketName), GuestCID: guestCID},
 	}, "", "  ")
 	if err != nil {
 		return err
@@ -150,6 +181,19 @@ func writeVMConfig(path string, req SpawnRequest) error {
 		return fmt.Errorf("write vm config: %w", err)
 	}
 	return nil
+}
+
+func (c *Client) ReadVMConfig() (VMConfig, error) {
+	configPath := shim.Path(c.Dir, shim.ConfigFile)
+	raw, err := os.ReadFile(configPath)
+	if err != nil {
+		return VMConfig{}, fmt.Errorf("read vm config: %w", err)
+	}
+	var cfg VMConfig
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return VMConfig{}, fmt.Errorf("parse vm config: %w", err)
+	}
+	return cfg, nil
 }
 
 // Stop stops the VM and returns once it is gone. A no-op if it was never
@@ -181,4 +225,104 @@ func (c *Client) Done() <-chan struct{} {
 		return nil
 	}
 	return c.handle.Done()
+}
+
+func dialer(ctx context.Context, addr string) (net.Conn, error) {
+	var d net.Dialer
+	conn, err := d.DialContext(ctx, "unix", addr)
+	if err != nil {
+		return nil, fmt.Errorf("dial exec socket: %w", err)
+	}
+	defer func() {
+		if err != nil {
+			conn.Close()
+		}
+	}()
+	// Firecracker answers once the guest has: a frozen VM leaves the handshake
+	// waiting for ever. It gets the dial's own deadline, then the connection is
+	// gRPC's, with its own.
+	if deadline, ok := ctx.Deadline(); ok {
+		if err = conn.SetDeadline(deadline); err != nil {
+			return nil, fmt.Errorf("set exec socket deadline: %w", err)
+		}
+	}
+	_, err = fmt.Fprintf(conn, "CONNECT %d\n", execSocketPort)
+	if err != nil {
+		return nil, fmt.Errorf("write exec socket handshake: %w", err)
+	}
+	line, err := readHandshake(conn)
+	if err != nil {
+		return nil, fmt.Errorf("read exec socket handshake: %w", err)
+	}
+	if !strings.HasPrefix(line, "OK ") {
+		conn.Close()
+		return nil, fmt.Errorf("exec socket: %s", strings.TrimSpace(line))
+	}
+	if err = conn.SetDeadline(time.Time{}); err != nil {
+		return nil, fmt.Errorf("clear exec socket deadline: %w", err)
+	}
+	return conn, nil
+}
+
+// Exec runs a command in the VM and returns once it ended. It stops with ctx:
+// the command is killed in the VM, and execTimeout bounds it whatever ctx says.
+func (c *Client) Exec(ctx context.Context, req ExecRequest) (ExecResponse, error) {
+	if c.handle == nil {
+		return ExecResponse{}, fmt.Errorf("vm not spawned")
+	}
+
+	dialOpt := grpc.WithContextDialer(dialer)
+	transportCreds := grpc.WithTransportCredentials(insecure.NewCredentials())
+	conn, err := grpc.NewClient("passthrough:///"+shim.Path(c.Dir, execSocketName), dialOpt, transportCreds)
+	if err != nil {
+		return ExecResponse{}, fmt.Errorf("create grpc client: %w", err)
+	}
+	defer conn.Close()
+	client := agentv1.NewAgentServiceClient(conn)
+	ctx, cancel := context.WithTimeout(ctx, execTimeout)
+	defer cancel()
+	stream, err := client.Exec(ctx)
+	if err != nil {
+		return ExecResponse{}, fmt.Errorf("exec failed: %w", err)
+	}
+
+	err = stream.Send(&agentv1.ExecInput{
+		Input: &agentv1.ExecInput_Start{
+			Start: &agentv1.ExecStart{
+				Args: req.Argv,
+				Cwd:  req.Cwd,
+				Env:  req.Env,
+			},
+		},
+	})
+	if err != nil {
+		return ExecResponse{}, fmt.Errorf("send exec start: %w", err)
+	}
+	closeErr := stream.CloseSend()
+	if closeErr != nil {
+		return ExecResponse{}, fmt.Errorf("close exec stream: %w", closeErr)
+	}
+	res := ExecResponse{}
+	for {
+		out, err := stream.Recv()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return ExecResponse{}, fmt.Errorf("recv exec output: %w", err)
+		}
+		switch o := out.Output.(type) {
+		case *agentv1.ExecOutput_Stdout:
+			res.Stdout = append(res.Stdout, o.Stdout...)
+		case *agentv1.ExecOutput_Stderr:
+			res.Stderr = append(res.Stderr, o.Stderr...)
+		case *agentv1.ExecOutput_ExitCode:
+			res.ExitCode = o.ExitCode
+			return res, nil
+		default:
+			return ExecResponse{}, fmt.Errorf("unknown exec output type %T", o)
+		}
+	}
+	// The only way out of the loop is io.EOF: the exit code message returns.
+	return ExecResponse{}, fmt.Errorf("exec stream closed without exit code")
 }

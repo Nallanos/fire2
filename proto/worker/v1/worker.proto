@@ -12,6 +12,7 @@ service WorkerService {
   rpc RemoveSandbox(RemoveSandboxRequest) returns (RemoveSandboxResponse);
   rpc ListRunningSandboxes(ListRunningSandboxesRequest) returns (ListRunningSandboxesResponse);
   rpc GetWorkerInfo(GetWorkerInfoRequest) returns (GetWorkerInfoResponse);
+  rpc ExecInSandbox(ExecInSandboxRequest) returns (ExecInSandboxResponse);
 }
 
 message Sandbox {
@@ -72,3 +73,15 @@ message GetWorkerInfoResponse {
   google.protobuf.Timestamp last_heartbeat = 9;
 }
 
+message ExecInSandboxRequest {
+  string sandbox_id = 1;
+  repeated string argv = 2;
+  map<string, string> env = 3;
+  string cwd = 4;
+}
+
+message ExecInSandboxResponse {
+  bytes stdout = 1;
+  bytes stderr = 2;
+  int32 exitCode = 3;
+}
