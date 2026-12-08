@@ -151,7 +151,13 @@ func loopbackUp() error {
 
 // startAgent runs this binary again as the agent. It returns its PID, or 0.
 func startAgent() int {
-	proc, err := os.StartProcess("/proc/self/exe", os.Args, &os.ProcAttr{
+	// The resolved path, not /proc/self/exe: the kernel names a process after
+	// the file it executes, and the agent would show up as "exe" in ps.
+	self, err := os.Executable()
+	if err != nil {
+		self = "/proc/self/exe"
+	}
+	proc, err := os.StartProcess(self, os.Args, &os.ProcAttr{
 		Env:   childEnv(),
 		Files: []*os.File{os.Stdin, os.Stdout, os.Stderr},
 	})
@@ -180,7 +186,7 @@ func reap() []int {
 	}
 }
 
-// shutdown stops everything and powers the machine off. It returns only if the
+// shutdown stops everything and ends the VM. It returns only if the
 // kernel refuses, and init then carries on.
 func shutdown(signals <-chan os.Signal) {
 	_ = unix.Kill(-1, unix.SIGTERM) // every process but init
@@ -199,7 +205,10 @@ wait:
 	}
 	_ = unix.Kill(-1, unix.SIGKILL)
 	unix.Sync()
-	if err := unix.Reboot(unix.LINUX_REBOOT_CMD_POWER_OFF); err != nil {
-		slog.Error("power off refused", "error", err)
+	// A restart, not a power off: Firecracker has no ACPI, a powered-off guest
+	// just halts and leaves Firecracker running, while a restart with reboot=k
+	// (in the boot args) makes Firecracker exit.
+	if err := unix.Reboot(unix.LINUX_REBOOT_CMD_RESTART); err != nil {
+		slog.Error("restart refused", "error", err)
 	}
 }
