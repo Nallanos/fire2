@@ -104,6 +104,26 @@ sandbox that is not `running`, `404` if the sandbox is not yours, `503` while it
 reachable yet (a VM is `running` seconds before its guest has started the agent), `504` after
 4 minutes. The command is killed if the client goes away.
 
+### MCP server
+
+`cmd/mcp` exposes the same API as an [MCP](https://modelcontextprotocol.io) server over stdio,
+so an agent such as Claude Code can drive sandboxes: `create_sandbox`, `list_sandboxes`,
+`get_sandbox`, `exec_command`, `delete_sandbox`. It is an HTTP client of the API, like the web
+app, and never touches the database.
+
+```bash
+go build -o ~/.local/bin/fire2-mcp ./cmd/mcp
+claude mcp add fire2 --scope user \
+  -e FIRE2_EMAIL=you@example.com -e FIRE2_PASSWORD=... \
+  -- ~/.local/bin/fire2-mcp
+```
+
+| Variable | |
+|----------|-|
+| `FIRE2_API_URL` | orchestrator URL, default `https://fire-orchestrator.duckdns.org` |
+| `FIRE2_TOKEN` | bearer token (e.g. from `cmd/devtoken` against a local stack) |
+| `FIRE2_EMAIL` · `FIRE2_PASSWORD` | or an account: the server logs in, and again when the session expires |
+
 ## Project status
 
 The orchestration layer (API, job queue, state machine, retries, cleanup, heartbeats,
