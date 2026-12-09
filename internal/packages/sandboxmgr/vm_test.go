@@ -67,7 +67,7 @@ func TestBootArgs(t *testing.T) {
 		want    string
 		wantErr bool
 	}{
-		{"", defaultBootArgs, false},
+		{"", defaultBootArgs + " init=/usr/local/bin/fire2-agent", false},
 		{"systemd", defaultBootArgs, false},
 		{"agent", defaultBootArgs + " init=/usr/local/bin/fire2-agent", false},
 		{"upstart", "", true},
@@ -83,12 +83,12 @@ func TestBootArgs(t *testing.T) {
 
 func TestConfigFromEnvInit(t *testing.T) {
 	t.Setenv("FIRECRACKER_INIT", "")
-	if got := ConfigFromEnv().Init; got != "systemd" {
-		t.Errorf("default Init = %q, want systemd", got)
-	}
-	t.Setenv("FIRECRACKER_INIT", "agent")
 	if got := ConfigFromEnv().Init; got != "agent" {
-		t.Errorf("Init = %q, want agent", got)
+		t.Errorf("default Init = %q, want agent", got)
+	}
+	t.Setenv("FIRECRACKER_INIT", "systemd")
+	if got := ConfigFromEnv().Init; got != "systemd" {
+		t.Errorf("Init = %q, want systemd", got)
 	}
 }
 

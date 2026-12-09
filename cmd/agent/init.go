@@ -6,7 +6,7 @@ import (
 )
 
 // The agent can be the VM's init (PID 1), when the kernel is booted with
-// init=/usr/local/bin/fire2-agent (FIRECRACKER_INIT=agent on the worker): no
+// init=/usr/local/bin/fire2-agent (FIRECRACKER_INIT=agent on the worker, the default): no
 // systemd, the boot is the kernel, the few mounts below, and the agent.
 //
 // As init it does not serve: it sets the machine up, then runs itself again as

@@ -67,7 +67,7 @@ type Config struct {
 	BaseDir         string // per-sandbox directories; locked by one worker
 	ShimPath        string // fire2-shim binary, one per VM
 	FirecrackerPath string // firecracker binary, run by the shim
-	Init            string // "systemd" (or empty: the image's init) or "agent" (the agent is PID 1)
+	Init            string // "agent" (or empty: the agent is PID 1, the default) or "systemd" (the image's init)
 }
 
 // ConfigFromEnv reads FIRECRACKER_IMAGE_DIR, FIRE2_THINPOOL_CONF,
@@ -81,7 +81,7 @@ func ConfigFromEnv() Config {
 		BaseDir:         runtimeClient.SandboxBaseDir(),
 		ShimPath:        envOr("FIRE2_SHIM_PATH", "/opt/fire2/fire2-shim"),
 		FirecrackerPath: envOr("FIRECRACKER_BIN", "/usr/local/bin/firecracker"),
-		Init:            envOr("FIRECRACKER_INIT", initSystemd),
+		Init:            envOr("FIRECRACKER_INIT", initAgent),
 	}
 }
 
@@ -96,10 +96,10 @@ func envOr(key, fallback string) string {
 // is reported when a sandbox is created, like the other settings.
 func (c Config) bootArgs() (string, error) {
 	switch c.Init {
-	case "", initSystemd:
-		return defaultBootArgs, nil
-	case initAgent:
+	case "", initAgent: // the default: the agent is PID 1
 		return defaultBootArgs + " " + agentInitArgs, nil
+	case initSystemd:
+		return defaultBootArgs, nil
 	}
 	return "", fmt.Errorf("FIRECRACKER_INIT=%q: want %q or %q", c.Init, initSystemd, initAgent)
 }
