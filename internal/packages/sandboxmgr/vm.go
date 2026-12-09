@@ -78,7 +78,10 @@ const (
 	// Remove, while being reported STARTING (which refreshes last_seen_at,
 	// so liveness never fires).
 	bootTimeout = 30 * time.Second
-	bootPoll    = 50 * time.Millisecond
+	// bootPoll is how often the boot wait asks Firecracker for its state (a GET
+	// on a unix socket, well under a millisecond). The VM is Running about 75 ms
+	// after the spawn: a 50 ms period added 25 ms on average to every create.
+	bootPoll = 10 * time.Millisecond
 )
 
 // Config locates what the worker needs on disk to boot Firecracker VMs.
@@ -214,6 +217,7 @@ type firecrackerVM struct {
 // its config file), then waits, bounded, for the VM to run. On failure the
 // caller stops and cleans up as after any failed create.
 func (f *firecrackerVM) Create(ctx context.Context) error {
+	rec := f.in.Timing
 	pool, err := f.cfg.pool()
 	if err != nil {
 		return err
@@ -222,10 +226,12 @@ func (f *firecrackerVM) Create(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	rec.Mark("vm_config")
 	rootDrive, err := pool.CreateVolume(f.in.ID)
 	if err != nil {
 		return err
 	}
+	rec.Mark("thin_volume")
 	if err := f.client.Spawn(runtimeClient.SpawnRequest{
 		ShimPath:        f.cfg.ShimPath,
 		FirecrackerPath: f.cfg.FirecrackerPath,
@@ -237,7 +243,10 @@ func (f *firecrackerVM) Create(ctx context.Context) error {
 	}); err != nil {
 		return err
 	}
-	return waitRunning(ctx, f.client.State, f.client.Done(), bootTimeout, bootPoll)
+	rec.Mark("shim_spawn")
+	err = waitRunning(ctx, f.client.State, f.client.Done(), bootTimeout, bootPoll)
+	rec.Mark("wait_running")
+	return err
 }
 func (f *firecrackerVM) Exec(ctx context.Context, cmd *Command) (ExecResponse, error) {
 	execReq := runtimeClient.ExecRequest{

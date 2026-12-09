@@ -10,6 +10,7 @@ import (
 
 	orchestratorv1 "github/nallanos/fire2/gen/orchestrator/v1"
 	runtimeClient "github/nallanos/fire2/internal/packages/runtime"
+	"github/nallanos/fire2/internal/timing"
 )
 
 // eventBuffer is how many state changes may wait for the worker to forward
@@ -273,6 +274,7 @@ func (m *Manager) Exec(ctx context.Context, cmd *Command) (ExecResponse, error) 
 		return ExecResponse{}, fmt.Errorf("%w: %s", ErrSandboxNotRunning, cmd.SandboxID)
 	}
 	m.mu.Unlock()
+	timing.FromContext(ctx).Mark("lookup")
 	resp, err := e.svc.vm.Exec(ctx, cmd)
 	if err != nil {
 		return ExecResponse{}, fmt.Errorf("%w: %s", err, cmd.SandboxID)

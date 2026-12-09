@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -15,6 +16,7 @@ import (
 	workerv1 "github/nallanos/fire2/gen/worker/v1"
 	sandboxpkg "github/nallanos/fire2/internal/packages/sandbox"
 	workerpkg "github/nallanos/fire2/internal/packages/worker"
+	"github/nallanos/fire2/internal/timing"
 )
 
 // CreateSandboxArgs are the arguments for the create-sandbox river job.
@@ -91,11 +93,23 @@ func NewCreateSandboxWorker(
 	}
 }
 
-func (w *CreateSandboxWorker) Work(ctx context.Context, job *river.Job[CreateSandboxArgs]) error {
+func (w *CreateSandboxWorker) Work(ctx context.Context, job *river.Job[CreateSandboxArgs]) (err error) {
 	sandboxID := job.Args.SandboxID
 	isFinalAttempt := job.Attempt >= job.MaxAttempts
 
+	// Where the attempt spends its time, logged when it ends (see logJobTiming).
+	rec := timing.New()
+	ctx = timing.NewContext(ctx, rec)
+	defer func() {
+		// Tell the waiting HTTP request now, not when River's completer gets to it.
+		if out, ok := outcomeOf(err); ok {
+			createDone.done(sandboxID, out)
+		}
+		logJobTiming(ctx, job, rec, err)
+	}()
+
 	sbx, err := w.sandboxRepo.GetByID(ctx, sandboxID)
+	rec.Mark("db_get_sandbox")
 	if err != nil {
 		return fmt.Errorf("get sandbox %s: %w", sandboxID, err)
 	}
@@ -158,6 +172,7 @@ func (w *CreateSandboxWorker) movedUnder(ctx context.Context, sandboxID, step st
 // stepScheduling transitions pending → scheduling.
 func (w *CreateSandboxWorker) stepScheduling(ctx context.Context, sandboxID string, isFinal bool, job *river.Job[CreateSandboxArgs]) error {
 	_, n, err := w.sandboxRepo.UpdateStatus(ctx, sandboxID, sandboxpkg.StatusScheduling, sandboxpkg.StatusPending)
+	timing.FromContext(ctx).Mark("db_set_scheduling")
 	if err != nil {
 		return w.maybeCleanup(ctx, sandboxID, isFinal, job, fmt.Errorf("set scheduling: %w", err))
 	}
@@ -179,7 +194,9 @@ func (w *CreateSandboxWorker) stepAssign(ctx context.Context, sbx sandboxpkg.San
 		return w.stepStartSandbox(ctx, sbx, isFinal, job)
 	}
 
+	rec := timing.FromContext(ctx)
 	workers, err := w.workerRepo.List(ctx)
+	rec.Mark("db_list_workers")
 	if err != nil {
 		return w.maybeCleanup(ctx, sbx.ID, isFinal, job, fmt.Errorf("list workers: %w", err))
 	}
@@ -188,6 +205,7 @@ func (w *CreateSandboxWorker) stepAssign(ctx context.Context, sbx sandboxpkg.San
 	// have filled up since. AssignWorker is the authoritative check: when it
 	// reports the worker full, drop it and choose again among the others.
 	candidates := buildCandidates(ctx, workers)
+	rec.Mark("candidates")
 	var assigned sandboxpkg.Sandbox
 	droppedFull := false
 	for {
@@ -206,6 +224,7 @@ func (w *CreateSandboxWorker) stepAssign(ctx context.Context, sbx sandboxpkg.San
 		}
 
 		assigned, err = w.sandboxRepo.AssignWorker(ctx, sbx.ID, chosen.Worker.ID)
+		rec.Mark("db_assign")
 		if errors.Is(err, sandboxpkg.ErrWorkerFull) {
 			droppedFull = true
 			candidates = slices.DeleteFunc(candidates, func(c WorkerCandidate) bool {
@@ -236,13 +255,15 @@ func (w *CreateSandboxWorker) stepStartSandbox(ctx context.Context, sbx sandboxp
 	startTime := time.Now()
 
 	// Resolve full address from worker row.
+	rec := timing.FromContext(ctx)
 	worker, err := w.workerRepo.Get(ctx, *sbx.WorkerID)
+	rec.Mark("db_get_worker")
 	if err != nil {
 		return w.maybeCleanup(ctx, sbx.ID, isFinal, job, fmt.Errorf("get worker %s: %w", *sbx.WorkerID, err))
 	}
 	address := normalizeWorkerAddress(worker.Address, int32(worker.Port))
 
-	client, err := NewClient(ctx, address)
+	client, err := WorkerClient(ctx, address)
 	if err != nil {
 		return w.maybeCleanup(ctx, sbx.ID, isFinal, job, fmt.Errorf("connect worker %s: %w", *sbx.WorkerID, err))
 	}
@@ -267,7 +288,9 @@ func (w *CreateSandboxWorker) stepStartSandbox(ctx context.Context, sbx sandboxp
 	// Measure the time it takes to start the sandbox.
 	slog.Info("create_sandbox: sandbox started", "sandbox_id", sbx.ID, "duration", time.Since(startTime).String())
 
+	rec.Skip() // the call recorded its own steps
 	_, n, err := w.sandboxRepo.UpdateStatus(ctx, sbx.ID, sandboxpkg.StatusStarting, sandboxpkg.StatusAssigned)
+	rec.Mark("db_set_starting")
 	if err != nil {
 		return w.maybeCleanup(ctx, sbx.ID, isFinal, job, fmt.Errorf("set starting: %w", err))
 	}
@@ -280,7 +303,10 @@ func (w *CreateSandboxWorker) stepStartSandbox(ctx context.Context, sbx sandboxp
 
 // stepAcknowledge transitions starting → running (the event handler may have done this already).
 func (w *CreateSandboxWorker) stepAcknowledge(ctx context.Context, sandboxID string, isFinal bool, job *river.Job[CreateSandboxArgs]) error {
+	rec := timing.FromContext(ctx)
+	rec.Skip()
 	sbx, err := w.sandboxRepo.GetByID(ctx, sandboxID)
+	rec.Mark("db_get_sandbox_ack")
 	if err != nil {
 		return w.maybeCleanup(ctx, sandboxID, isFinal, job, err)
 	}
@@ -291,6 +317,7 @@ func (w *CreateSandboxWorker) stepAcknowledge(ctx context.Context, sandboxID str
 
 	_, n, err := w.sandboxRepo.UpdateStatus(ctx, sandboxID, sandboxpkg.StatusRunning,
 		sandboxpkg.StatusStarting)
+	rec.Mark("db_set_running")
 	if err != nil {
 		return w.maybeCleanup(ctx, sandboxID, isFinal, job, fmt.Errorf("set running: %w", err))
 	}
@@ -338,13 +365,17 @@ func (w *CreateSandboxWorker) maybeCleanup(ctx context.Context, sandboxID string
 	return river.JobCancel(fmt.Errorf("max attempts exhausted for sandbox=%s: %w", sandboxID, origErr))
 }
 
-// buildCandidates contacts each worker via gRPC to fetch current load info.
+// buildCandidates contacts every live worker via gRPC to fetch its current load
+// info. The workers are asked at the same time: a call is a network round trip,
+// and asking them one after the other made the step last the sum of their
+// distances instead of the longest.
 func buildCandidates(ctx context.Context, workers []workerpkg.Worker) []WorkerCandidate {
 	gctx, cancel := context.WithTimeout(ctx, candidatesTimeout)
 	defer cancel()
 
-	candidates := make([]WorkerCandidate, 0, len(workers))
-	for _, w := range workers {
+	infos := make([]*workerv1.GetWorkerInfoResponse, len(workers))
+	var wg sync.WaitGroup
+	for i, w := range workers {
 		// Defensive liveness check: skip workers whose heartbeat has gone stale
 		// before the reaper has flipped their status. This also avoids wasting
 		// the 5s GetWorkerInfo timeout below on a worker that is already dead.
@@ -353,21 +384,57 @@ func buildCandidates(ctx context.Context, workers []workerpkg.Worker) []WorkerCa
 			continue
 		}
 		addr := normalizeWorkerAddress(w.Address, int32(w.Port))
-		c, err := NewClient(gctx, addr)
-		if err != nil {
-			continue
-		}
-		info, err := c.GetWorkerInfo(gctx, &workerv1.GetWorkerInfoRequest{})
-		_ = c.Close()
-		if err != nil {
-			continue
-		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c, err := WorkerClient(gctx, addr)
+			if err != nil {
+				return
+			}
+			info, err := c.GetWorkerInfo(gctx, &workerv1.GetWorkerInfoRequest{})
+			if err != nil {
+				return
+			}
+			infos[i] = info
+		}()
+	}
+	wg.Wait()
 
+	candidates := make([]WorkerCandidate, 0, len(workers))
+	for i, w := range workers {
+		if infos[i] == nil {
+			continue
+		}
 		// Wrap in the db.Worker-shaped struct the scheduler expects.
 		candidates = append(candidates, WorkerCandidate{
 			Worker: w,
-			Info:   info,
+			Info:   infos[i],
 		})
 	}
 	return candidates
+}
+
+// logJobTiming logs where one attempt of the create job spent its time: the
+// steps it recorded (worker_* ones are the CreateSandbox call, split as the
+// worker reported it), and queue_ms, how long River held the job before this
+// attempt started (a difference of the database's clock; it includes the retry
+// backoff on a later attempt). Info level when the attempt failed or took more
+// than a second, debug otherwise.
+func logJobTiming(ctx context.Context, job *river.Job[CreateSandboxArgs], rec *timing.Recorder, err error) {
+	level := slog.LevelDebug
+	if err != nil || rec.Total() > time.Second {
+		level = slog.LevelInfo
+	}
+	if !slog.Default().Enabled(ctx, level) {
+		return
+	}
+	attrs := []any{"sandbox_id", job.Args.SandboxID, "attempt", job.Attempt}
+	if job.AttemptedAt != nil {
+		attrs = append(attrs, "queue_ms", float64(job.AttemptedAt.Sub(job.CreatedAt).Microseconds())/1000)
+	}
+	attrs = append(attrs, rec.LogAttrs()...)
+	if err != nil {
+		attrs = append(attrs, "err", err.Error())
+	}
+	slog.Log(ctx, level, "create_sandbox: job timing", attrs...)
 }

@@ -6,6 +6,7 @@ import (
 
 	orchestratorv1 "github/nallanos/fire2/gen/orchestrator/v1"
 	"github/nallanos/fire2/internal/packages/sandboxmgr"
+	"github/nallanos/fire2/internal/timing"
 )
 
 // SandboxManager is what the worker needs from sandboxmgr.Manager. The worker
@@ -27,6 +28,7 @@ func (w *WorkerService) CreateSandbox(ctx context.Context, in CreateSandboxInput
 		ID:         in.ID,
 		VcpuCount:  in.VcpuCount,
 		MemSizeMib: in.MemSizeMib,
+		Timing:     timing.FromContext(ctx),
 	})
 }
 

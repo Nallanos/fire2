@@ -15,6 +15,7 @@ import (
 
 	agentv1 "github/nallanos/fire2/gen/agent/v1"
 	"github/nallanos/fire2/internal/packages/shim"
+	"github/nallanos/fire2/internal/timing"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -271,7 +272,15 @@ func (c *Client) Exec(ctx context.Context, req ExecRequest) (ExecResponse, error
 		return ExecResponse{}, fmt.Errorf("vm not spawned")
 	}
 
-	dialOpt := grpc.WithContextDialer(dialer)
+	rec := timing.FromContext(ctx)
+	rec.Skip()
+	// gRPC dials on the first call: the vsock handshake is timed where it runs.
+	dialOpt := grpc.WithContextDialer(func(ctx context.Context, addr string) (net.Conn, error) {
+		t0 := time.Now()
+		conn, err := dialer(ctx, addr)
+		rec.Add("vsock_connect", time.Since(t0))
+		return conn, err
+	})
 	transportCreds := grpc.WithTransportCredentials(insecure.NewCredentials())
 	conn, err := grpc.NewClient("passthrough:///"+shim.Path(c.Dir, execSocketName), dialOpt, transportCreds)
 	if err != nil {
@@ -282,6 +291,7 @@ func (c *Client) Exec(ctx context.Context, req ExecRequest) (ExecResponse, error
 	ctx, cancel := context.WithTimeout(ctx, execTimeout)
 	defer cancel()
 	stream, err := client.Exec(ctx)
+	rec.Mark("agent_stream_open") // the vsock handshake and gRPC's setup, then the stream
 	if err != nil {
 		return ExecResponse{}, fmt.Errorf("exec failed: %w", err)
 	}
@@ -318,6 +328,7 @@ func (c *Client) Exec(ctx context.Context, req ExecRequest) (ExecResponse, error
 			res.Stderr = append(res.Stderr, o.Stderr...)
 		case *agentv1.ExecOutput_ExitCode:
 			res.ExitCode = o.ExitCode
+			rec.Mark("agent_run")
 			return res, nil
 		default:
 			return ExecResponse{}, fmt.Errorf("unknown exec output type %T", o)

@@ -56,6 +56,7 @@ func New(cfg Config, pool *pgxpool.Pool, riverClient *river.Client[pgx.Tx]) *App
 	r.Route("/api", func(r chi.Router) {
 		r.Mount("/auth", authHandlers.Routes())
 		r.Route("/sandboxes", func(r chi.Router) {
+			r.Use(orchestrator.ServerTiming)
 			r.Use(orchestrator.RequireAuth(authSvc))
 			r.Mount("/", orchestratorHandlers.Routes())
 		})
