@@ -213,7 +213,7 @@ func ServeGRPC(address string, srv workerv1.WorkerServiceServer, opts ...grpc.Se
 	boundPort := lis.Addr().(*net.TCPAddr).Port
 	slog.Info("worker gRPC listening", "address", lis.Addr().String())
 
-	grpcServer := grpc.NewServer(opts...)
+	grpcServer := grpc.NewServer(append([]grpc.ServerOption{grpc.ChainUnaryInterceptor(TimingInterceptor)}, opts...)...)
 	workerv1.RegisterWorkerServiceServer(grpcServer, srv)
 
 	slog.Info("worker gRPC server started", "address", lis.Addr().String())

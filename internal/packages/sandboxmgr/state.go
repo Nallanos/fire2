@@ -11,6 +11,7 @@ import (
 	"time"
 
 	orchestratorv1 "github/nallanos/fire2/gen/orchestrator/v1"
+	"github/nallanos/fire2/internal/timing"
 )
 
 // State is the closed sandbox state vocabulary shared with the orchestrator.
@@ -57,6 +58,9 @@ type CreateInput struct {
 	ID         string
 	VcpuCount  int32
 	MemSizeMib int32
+	// Timing, when set, receives the steps of the boot. It is the caller's
+	// request recorder (see internal/timing); nil records nothing.
+	Timing *timing.Recorder
 }
 
 // Command is a command to run inside a sandbox's VM.

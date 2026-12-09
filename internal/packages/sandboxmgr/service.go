@@ -151,10 +151,12 @@ func (s *Service) create(ctx context.Context, in CreateInput) error {
 	if s.vm != nil {
 		return fmt.Errorf("sandbox %s: already created", s.id)
 	}
+	in.Timing.Mark("actor_queue")
 	v, err := s.newVM(in)
 	if err != nil {
 		return err
 	}
+	in.Timing.Mark("new_vm")
 	s.vm = v
 	if err := v.Create(ctx); err != nil {
 		if cleanupErr := s.remove(); cleanupErr != nil {
@@ -167,6 +169,7 @@ func (s *Service) create(ctx context.Context, in CreateInput) error {
 
 	// Report RUNNING now rather than one poll interval later.
 	s.poll(ctx)
+	in.Timing.Mark("report_running")
 	return nil
 }
 

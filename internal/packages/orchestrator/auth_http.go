@@ -11,6 +11,7 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	authpkg "github/nallanos/fire2/internal/packages/auth"
+	"github/nallanos/fire2/internal/timing"
 )
 
 type AuthHandlers struct {
@@ -152,6 +153,7 @@ func RequireAuth(authSvc *authpkg.Service) func(http.Handler) http.Handler {
 				http.Error(w, "invalid or expired session", http.StatusUnauthorized)
 				return
 			}
+			timing.FromContext(r.Context()).Mark("auth")
 			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), userContextKey{}, user)))
 		})
 	}
