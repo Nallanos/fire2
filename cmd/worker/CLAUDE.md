@@ -26,7 +26,7 @@ The worker holds **no database credentials**. It first calls `OrchestratorServic
 | `WORKER_MEM_BUDGET` | `0` (auto-detects total RAM from `/proc/meminfo`) |
 | `FIRECRACKER_IMAGE_DIR` | — (holds `vmlinux`; checked at each create) |
 | `FIRECRACKER_SANDBOX_DIR` | `/tmp` (per-sandbox directories, locked by the worker) |
-| `FIRECRACKER_INIT` | `systemd` (`agent`: the agent is the VM's PID 1, `init=` added to the kernel command line) |
+| `FIRECRACKER_INIT` | `agent`: the agent is the VM's PID 1, `init=` added to the kernel command line (`systemd`: the image's init) |
 | `FIRE2_THINPOOL_CONF` | `/etc/fire2/thinpool.conf` (dm-thin pool settings, see `internal/packages/thin`) |
 | `FIRE2_SHIM_PATH` | `/opt/fire2/fire2-shim` (one per VM, see `internal/packages/shim`) |
 | `FIRECRACKER_BIN` | `/usr/local/bin/firecracker` (run by the shim) |

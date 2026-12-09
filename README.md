@@ -156,7 +156,7 @@ make sandbox-smoke     # smoke-test the endpoints
 | `WORKER_CPU_BUDGET` · `WORKER_MEM_BUDGET` | worker | capacity |
 | `FIRECRACKER_IMAGE_DIR` | worker | directory holding `vmlinux` and `rootfs.ext4` |
 | `FIRECRACKER_SANDBOX_DIR` | worker | per-sandbox working directories (default `/tmp`) |
-| `FIRECRACKER_INIT` | worker | `systemd` (default) or `agent`: the agent as the VM's PID 1 (kernel arg `init=/usr/local/bin/fire2-agent`), no systemd |
+| `FIRECRACKER_INIT` | worker | `agent` (default): the agent as the VM's PID 1 (kernel arg `init=/usr/local/bin/fire2-agent`), no systemd; or `systemd`: the image's init |
 
 ### The sandbox root filesystem
 
@@ -176,10 +176,12 @@ image's raw bytes). Do not bake a secret into a base image.
 
 The agent starts as soon as the file systems are mounted (`rootfs/fire2-agent.service`, no
 default dependencies), and the units listed in `rootfs/masked-units` (with the reason for each) are
-masked so the boot does not spend time on them; the default target is `multi-user.target`. With
-`FIRECRACKER_INIT=agent` the worker boots the kernel with `init=/usr/local/bin/fire2-agent` and the
-agent is PID 1 (see `cmd/agent/init.go`): it mounts `/proc /sys /dev /run /tmp`..., runs itself as
-a child and reaps zombies. The same rootfs serves both.
+masked so the boot does not spend time on them; the default target is `multi-user.target`. That is
+the `FIRECRACKER_INIT=systemd` mode. By default (`FIRECRACKER_INIT=agent`) the worker boots the
+kernel with `init=/usr/local/bin/fire2-agent` and the agent is PID 1 (see `cmd/agent/init.go`): it
+mounts `/proc /sys /dev /run /tmp`..., runs itself as a child and reaps zombies; there is no systemd
+in the VM, and the agent is ready about 1.3 s after the kernel starts instead of 2.9 s. The same
+rootfs serves both, but it must be built from this repository: an older agent cannot be init.
 
 Host `dist/rootfs.ext4` where `firecracker_rootfs_url` points. `make firecracker-smoke` boots a
 VM from the images on a worker and runs a command in it, which fails if the agent is missing.
