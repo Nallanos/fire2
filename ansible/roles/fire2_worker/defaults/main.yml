@@ -60,6 +60,14 @@ firecracker_images_dir: "{{ fire2_install_dir }}/firecracker/images"
 #   systemd  the image's init: a full Ubuntu (systemctl, services), slower boot
 firecracker_init: agent
 
+# Kernel log of the sandbox VMs on their serial console, read by the worker as
+# FIRECRACKER_KERNEL_LOG:
+#   quiet    only errors (default): the emulated UART costs ~400 ms of boot when
+#            the kernel prints its whole log
+#   verbose  the whole kernel log, in firecracker.log of the sandbox's directory:
+#            to debug a boot
+firecracker_kernel_log: quiet
+
 # Per-VM working directories (socket + writable rootfs copy) live here, owned
 # by fire2. Read by the worker as FIRECRACKER_SANDBOX_DIR; the Go default
 # (/tmp) is only meant for local dev.
