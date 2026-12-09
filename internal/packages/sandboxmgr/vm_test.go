@@ -62,22 +62,49 @@ func TestWaitRunningAbortsOnShutdown(t *testing.T) {
 }
 
 func TestBootArgs(t *testing.T) {
+	const quiet = "console=ttyS0 reboot=k panic=1 pci=off i8042.dumbkbd quiet"
+	const verbose = "console=ttyS0 reboot=k panic=1 pci=off i8042.dumbkbd"
+	const agent = " init=/usr/local/bin/fire2-agent"
 	tests := []struct {
-		init    string
-		want    string
-		wantErr bool
+		init, log string
+		want      string
+		wantErr   string
 	}{
-		{"", defaultBootArgs + " init=/usr/local/bin/fire2-agent", false},
-		{"systemd", defaultBootArgs, false},
-		{"agent", defaultBootArgs + " init=/usr/local/bin/fire2-agent", false},
-		{"upstart", "", true},
-		{"Agent", "", true},
+		{"", "", quiet + agent, ""},
+		{"systemd", "quiet", quiet, ""},
+		{"agent", "", quiet + agent, ""},
+		{"systemd", "verbose", verbose, ""},
+		{"", "verbose", verbose + agent, ""},
+		{"upstart", "", "", "FIRECRACKER_INIT"},
+		{"Agent", "", "", "FIRECRACKER_INIT"},
+		{"", "debug", "", "FIRECRACKER_KERNEL_LOG"},
+		{"agent", "Quiet", "", "FIRECRACKER_KERNEL_LOG"},
 	}
 	for _, tt := range tests {
-		got, err := Config{Init: tt.init}.bootArgs()
-		if (err != nil) != tt.wantErr || got != tt.want {
-			t.Errorf("Init=%q: bootArgs = %q, %v; want %q (error %v)", tt.init, got, err, tt.want, tt.wantErr)
+		got, err := Config{Init: tt.init, KernelLog: tt.log}.bootArgs()
+		if tt.wantErr == "" && err != nil || tt.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tt.wantErr)) || got != tt.want {
+			t.Errorf("Init=%q KernelLog=%q: bootArgs = %q, %v; want %q (error %q)", tt.init, tt.log, got, err, tt.want, tt.wantErr)
 		}
+	}
+}
+
+func TestBootArgsAlwaysKeepTheSerialConsole(t *testing.T) {
+	for _, log := range []string{"", "quiet", "verbose"} {
+		got, err := Config{KernelLog: log}.bootArgs()
+		if err != nil || !strings.Contains(got, "console=ttyS0") {
+			t.Errorf("KernelLog=%q: %q, %v: the serial console must stay available", log, got, err)
+		}
+	}
+}
+
+func TestConfigFromEnvKernelLog(t *testing.T) {
+	t.Setenv("FIRECRACKER_KERNEL_LOG", "")
+	if got := ConfigFromEnv().KernelLog; got != "quiet" {
+		t.Errorf("default KernelLog = %q, want quiet", got)
+	}
+	t.Setenv("FIRECRACKER_KERNEL_LOG", "verbose")
+	if got := ConfigFromEnv().KernelLog; got != "verbose" {
+		t.Errorf("KernelLog = %q, want verbose", got)
 	}
 }
 
@@ -101,5 +128,17 @@ func TestNewFirecrackerVMRejectsUnknownInit(t *testing.T) {
 	_, err := cfg.newFirecrackerVM(CreateInput{})
 	if err == nil || !strings.Contains(err.Error(), "FIRECRACKER_INIT") {
 		t.Fatalf("an unknown FIRECRACKER_INIT must fail the create, got %v", err)
+	}
+}
+
+func TestNewFirecrackerVMRejectsUnknownKernelLog(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "vmlinux"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{ImageDir: dir, KernelLog: "bogus"}
+	_, err := cfg.newFirecrackerVM(CreateInput{})
+	if err == nil || !strings.Contains(err.Error(), "FIRECRACKER_KERNEL_LOG") {
+		t.Fatalf("an unknown FIRECRACKER_KERNEL_LOG must fail the create, got %v", err)
 	}
 }

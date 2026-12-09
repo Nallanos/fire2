@@ -39,7 +39,28 @@ type vmFactory func(in CreateInput) (vm, error)
 // left running. It fails if the sandbox has no live shim.
 type vmAttacher func(sandboxID string) (vm, error)
 
-const defaultBootArgs = "console=ttyS0 reboot=k panic=1 pci=off"
+// defaultBootArgs is the kernel command line every sandbox gets, whatever the
+// settings:
+//   - console=ttyS0: the serial console, Firecracker's output (firecracker.log
+//     in the sandbox's directory) keeps the guest's console;
+//   - reboot=k panic=1: a reboot or a panic ends the VM, so Firecracker exits;
+//   - pci=off: Firecracker's devices are all virtio-mmio, a PCI scan is useless;
+//   - i8042.dumbkbd: the kernel no longer resets the PS/2 keyboard at boot.
+//     Firecracker's i8042 never answers that reset, and the kernel waits ~450 ms
+//     for it before it mounts the root file system. The keyboard stays registered,
+//     so the SendCtrlAltDel API action still reboots the guest.
+const defaultBootArgs = "console=ttyS0 reboot=k panic=1 pci=off i8042.dumbkbd"
+
+// quietBootArgs keeps the kernel from printing its boot log on the console. On
+// Firecracker the serial console is an emulated UART: every character is a VM
+// exit, which makes the full log cost ~400 ms of boot. Errors still show.
+const quietBootArgs = "quiet"
+
+// Values of FIRECRACKER_KERNEL_LOG.
+const (
+	kernelLogQuiet   = "quiet"   // default: only errors on the console
+	kernelLogVerbose = "verbose" // the whole kernel log, to debug a boot
+)
 
 // agentInitArgs makes the kernel run the agent as init (PID 1) instead of
 // systemd: see cmd/agent/init.go.
@@ -68,10 +89,11 @@ type Config struct {
 	ShimPath        string // fire2-shim binary, one per VM
 	FirecrackerPath string // firecracker binary, run by the shim
 	Init            string // "agent" (or empty: the agent is PID 1, the default) or "systemd" (the image's init)
+	KernelLog       string // "quiet" (or empty: errors only) or "verbose" (whole kernel log on the serial console)
 }
 
 // ConfigFromEnv reads FIRECRACKER_IMAGE_DIR, FIRE2_THINPOOL_CONF,
-// FIRE2_SHIM_PATH, FIRECRACKER_BIN, FIRECRACKER_INIT and the sandbox base dir once. Missing
+// FIRE2_SHIM_PATH, FIRECRACKER_BIN, FIRECRACKER_INIT, FIRECRACKER_KERNEL_LOG and the sandbox base dir once. Missing
 // values are reported when a sandbox is created, so a worker without
 // Firecracker can still start (local dev).
 func ConfigFromEnv() Config {
@@ -82,6 +104,7 @@ func ConfigFromEnv() Config {
 		ShimPath:        envOr("FIRE2_SHIM_PATH", "/opt/fire2/fire2-shim"),
 		FirecrackerPath: envOr("FIRECRACKER_BIN", "/usr/local/bin/firecracker"),
 		Init:            envOr("FIRECRACKER_INIT", initAgent),
+		KernelLog:       envOr("FIRECRACKER_KERNEL_LOG", kernelLogQuiet),
 	}
 }
 
@@ -93,15 +116,25 @@ func envOr(key, fallback string) string {
 }
 
 // bootArgs is the kernel command line of a sandbox. An unknown FIRECRACKER_INIT
-// is reported when a sandbox is created, like the other settings.
+// or FIRECRACKER_KERNEL_LOG is reported when a sandbox is created, like the
+// other settings.
 func (c Config) bootArgs() (string, error) {
+	args := defaultBootArgs
+	switch c.KernelLog {
+	case "", kernelLogQuiet:
+		args += " " + quietBootArgs
+	case kernelLogVerbose:
+	default:
+		return "", fmt.Errorf("FIRECRACKER_KERNEL_LOG=%q: want %q or %q", c.KernelLog, kernelLogQuiet, kernelLogVerbose)
+	}
 	switch c.Init {
 	case "", initAgent: // the default: the agent is PID 1
-		return defaultBootArgs + " " + agentInitArgs, nil
+		args += " " + agentInitArgs
 	case initSystemd:
-		return defaultBootArgs, nil
+	default:
+		return "", fmt.Errorf("FIRECRACKER_INIT=%q: want %q or %q", c.Init, initSystemd, initAgent)
 	}
-	return "", fmt.Errorf("FIRECRACKER_INIT=%q: want %q or %q", c.Init, initSystemd, initAgent)
+	return args, nil
 }
 
 func (c Config) kernelPath() (string, error) {
