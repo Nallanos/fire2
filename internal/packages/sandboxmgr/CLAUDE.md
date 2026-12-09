@@ -9,7 +9,7 @@ Owns every sandbox hosted by a worker. The worker (`internal/packages/worker`) g
 | `Manager` | `manager.go`, `audit.go` | Map of sandboxes, capacity, state snapshot, event stream, audit loop |
 | `Service` | `service.go` | Actor of one sandbox: one goroutine owning its VM |
 | `vm` | `vm.go` | What a Service drives; `firecrackerVM` (a VM under its `fire2-shim`) in production, a fake in tests |
-| `Config` | `vm.go` | `FIRECRACKER_IMAGE_DIR`, `FIRE2_THINPOOL_CONF`, `FIRE2_SHIM_PATH`, `FIRECRACKER_BIN`, sandbox base dir, read once |
+| `Config` | `vm.go` | `FIRECRACKER_IMAGE_DIR`, `FIRE2_THINPOOL_CONF`, `FIRE2_SHIM_PATH`, `FIRECRACKER_BIN`, `FIRECRACKER_INIT` (kernel `init=`, `Config.bootArgs`), sandbox base dir, read once |
 | `LockBaseDir` | `lock.go` | Exclusive `flock` on the base dir: one worker process per dir |
 
 ## States

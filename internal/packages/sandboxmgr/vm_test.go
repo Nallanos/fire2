@@ -3,6 +3,9 @@ package sandboxmgr
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -55,5 +58,48 @@ func TestWaitRunningAbortsOnShutdown(t *testing.T) {
 	state := func(context.Context) (State, error) { return StateStarting, nil }
 	if err := waitRunning(ctx, state, nil, time.Hour, time.Millisecond); !errors.Is(err, context.Canceled) {
 		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+}
+
+func TestBootArgs(t *testing.T) {
+	tests := []struct {
+		init    string
+		want    string
+		wantErr bool
+	}{
+		{"", defaultBootArgs, false},
+		{"systemd", defaultBootArgs, false},
+		{"agent", defaultBootArgs + " init=/usr/local/bin/fire2-agent", false},
+		{"upstart", "", true},
+		{"Agent", "", true},
+	}
+	for _, tt := range tests {
+		got, err := Config{Init: tt.init}.bootArgs()
+		if (err != nil) != tt.wantErr || got != tt.want {
+			t.Errorf("Init=%q: bootArgs = %q, %v; want %q (error %v)", tt.init, got, err, tt.want, tt.wantErr)
+		}
+	}
+}
+
+func TestConfigFromEnvInit(t *testing.T) {
+	t.Setenv("FIRECRACKER_INIT", "")
+	if got := ConfigFromEnv().Init; got != "systemd" {
+		t.Errorf("default Init = %q, want systemd", got)
+	}
+	t.Setenv("FIRECRACKER_INIT", "agent")
+	if got := ConfigFromEnv().Init; got != "agent" {
+		t.Errorf("Init = %q, want agent", got)
+	}
+}
+
+func TestNewFirecrackerVMRejectsUnknownInit(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "vmlinux"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{ImageDir: dir, Init: "bogus"}
+	_, err := cfg.newFirecrackerVM(CreateInput{})
+	if err == nil || !strings.Contains(err.Error(), "FIRECRACKER_INIT") {
+		t.Fatalf("an unknown FIRECRACKER_INIT must fail the create, got %v", err)
 	}
 }

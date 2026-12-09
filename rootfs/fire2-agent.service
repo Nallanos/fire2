@@ -1,6 +1,14 @@
 [Unit]
 Description=fire2 agent: runs, inside the sandbox, the commands the host sends over vsock
+# Started as soon as the file systems are mounted, not after basic.target: the
+# agent is what the host waits for, and the rest of the boot (udev, tmpfiles,
+# journald sockets...) is not something it needs. local-fs.target is kept so that
+# /tmp is already its tmpfs when the first command runs. Nothing orders
+# sysinit.target after the agent: it is pulled in by it (WantedBy), not awaited.
+DefaultDependencies=no
 After=local-fs.target
+Conflicts=shutdown.target
+Before=shutdown.target
 
 [Service]
 ExecStart=/usr/local/bin/fire2-agent
@@ -9,4 +17,4 @@ Restart=always
 RestartSec=1
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=sysinit.target

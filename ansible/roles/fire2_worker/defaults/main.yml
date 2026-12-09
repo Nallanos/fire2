@@ -53,6 +53,13 @@ firecracker_kernel_sha256: ""
 firecracker_rootfs_sha256: ""
 firecracker_images_dir: "{{ fire2_install_dir }}/firecracker/images"
 
+# Init of the sandbox VMs, read by the worker as FIRECRACKER_INIT:
+#   systemd  the image's init (default)
+#   agent    the fire2 agent is PID 1 (kernel arg init=/usr/local/bin/fire2-agent):
+#            boots faster, no systemd in the VM. Needs a rootfs built with the
+#            agent (make rootfs); opt-in.
+firecracker_init: systemd
+
 # Per-VM working directories (socket + writable rootfs copy) live here, owned
 # by fire2. Read by the worker as FIRECRACKER_SANDBOX_DIR; the Go default
 # (/tmp) is only meant for local dev.

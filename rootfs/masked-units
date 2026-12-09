@@ -1,0 +1,23 @@
+# Units install-agent.sh masks in the sandbox image (a symlink to /dev/null in
+# /etc/systemd/system): they cost boot time and a sandbox has no use for them.
+# Format: UNIT, then a justification (required) on the same line. Template units
+# (name@.service) mask every instance. Not masked on purpose: systemd-journald
+# and udev (logs, /dev), tmp.mount and var-lib-systemd.mount (writable /tmp and
+# state), serial-getty@ttyS0 (the debug console), dev-mqueue.mount.
+
+ldconfig.service                         ld.so.cache is built into the image; dpkg runs ldconfig itself when a package adds a library (1.3 s of the boot)
+systemd-update-done.service              only compares /usr to its stamp after an OS update, ordered after ldconfig
+fcnet.service                            configures eth0 from the MAC address; a sandbox has no network interface
+getty@.service                           no virtual consoles in a VM without a screen (getty@tty1..6)
+getty-static.service                     starts the getty@ above
+ssh.socket                               the image holds no SSH host key (install-agent.sh removes them), sshd could not answer
+ssh.service                              same: no host key, and commands go through the agent
+modprobe@.service                        no /lib/modules in the image, the kernel has what it needs built in (vsock included)
+systemd-modules-load.service             same: nothing to load
+systemd-binfmt.service                   no extra binary formats to register
+systemd-journal-catalog-update.service   rebuilds the journal message catalog, only read by journalctl -x
+sys-kernel-debug.mount                   debugfs is not needed by a sandbox
+dev-hugepages.mount                      no hugepages in a sandbox
+systemd-pstore.service                   no pstore backend in a Firecracker VM
+systemd-update-utmp.service              utmp/wtmp records of boot and shutdown, nobody reads them
+systemd-update-utmp-runlevel.service     same, for runlevel changes

@@ -13,6 +13,13 @@ import (
 const vsockPort = 1024 // The vsock port to listen on. This is the same port that the host uses to connect to the agent.
 
 func main() {
+	if shouldRunAsInit(os.Getpid(), os.Getenv) {
+		runInit()
+	}
+	serve()
+}
+
+func serve() {
 	listener, err := vsock.Listen(vsockPort, nil)
 	if err != nil {
 		slog.Error("failed to listen on vsock", "error", err)
