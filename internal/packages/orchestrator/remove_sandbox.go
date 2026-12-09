@@ -29,7 +29,7 @@ func removeSandboxOnWorker(ctx context.Context, workerRepo workerpkg.Repository,
 		return fmt.Errorf("get worker %s: %w", workerID, err)
 	}
 
-	client, err := NewClient(ctx, normalizeWorkerAddress(worker.Address, int32(worker.Port)))
+	client, err := WorkerClient(ctx, normalizeWorkerAddress(worker.Address, int32(worker.Port)))
 	if err != nil {
 		return fmt.Errorf("connect worker %s: %w", workerID, err)
 	}

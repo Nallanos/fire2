@@ -1,6 +1,8 @@
 package app
 
 import (
+	"time"
+
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
@@ -9,6 +11,11 @@ import (
 	"github/nallanos/fire2/internal/packages/orchestrator"
 	sandboxpkg "github/nallanos/fire2/internal/packages/sandbox"
 	workerpkg "github/nallanos/fire2/internal/packages/worker"
+)
+
+const (
+	fetchCooldown     = 10 * time.Millisecond
+	fetchPollInterval = 200 * time.Millisecond
 )
 
 // NewRiverClient builds the orchestrator's River client: the five workers, the
@@ -35,9 +42,16 @@ func NewRiverClient(pool *pgxpool.Pool, cfg Config, retry river.ClientRetryPolic
 			"cleanup":                     {MaxWorkers: 5},
 			orchestrator.ReapSandboxQueue: {MaxWorkers: 1},
 		},
-		Workers:     workers,
-		MaxAttempts: 5,
-		RetryPolicy: retry,
+		Workers: workers,
+		// River's defaults (100ms, 1s) put a create job 50ms to 1s behind its
+		// insertion: a job is fetched at most once per FetchCooldown, and a
+		// notification the cooldown swallowed waits for the next poll. Jobs here are
+		// few and a create has a caller waiting, so fetch sooner. An idle poll is one
+		// indexed query per queue.
+		FetchCooldown:     fetchCooldown,
+		FetchPollInterval: fetchPollInterval,
+		MaxAttempts:       5,
+		RetryPolicy:       retry,
 		// Explicit, not River's default: it must cover an attempt of the create
 		// job (see orchestrator.JobTimeout).
 		JobTimeout: orchestrator.JobTimeout,

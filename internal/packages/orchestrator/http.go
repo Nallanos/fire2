@@ -22,6 +22,7 @@ import (
 	workerv1 "github/nallanos/fire2/gen/worker/v1"
 	sandboxpkg "github/nallanos/fire2/internal/packages/sandbox"
 	workerpkg "github/nallanos/fire2/internal/packages/worker"
+	"github/nallanos/fire2/internal/timing"
 )
 
 // listWorkerTimeout bounds how long listSandboxes waits on any single worker.
@@ -126,6 +127,9 @@ func (h *HTTPHandlers) createSandbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	rec := timing.FromContext(r.Context())
+	rec.Mark("parse")
+
 	// Fast-path: refuse early if no workers are registered.
 	workers, err := h.workerRepo.List(r.Context())
 	if err != nil {
@@ -133,6 +137,7 @@ func (h *HTTPHandlers) createSandbox(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "failed to list workers", http.StatusInternalServerError)
 		return
 	}
+	rec.Mark("db_workers")
 	if len(workers) == 0 {
 		slog.Warn("no workers available for sandbox creation")
 		http.Error(w, "no workers available", http.StatusServiceUnavailable)
@@ -156,7 +161,9 @@ func (h *HTTPHandlers) createSandbox(w http.ResponseWriter, r *http.Request) {
 		memSizeMib = defaultMemSizeMib
 	}
 
-	// Subscribe before the insert so we don't miss the completion event.
+	// Subscribe before the insert so we don't miss the completion event. The job
+	// also tells this request directly when it ends (see createWaiters): River's
+	// event comes late, so the request takes whichever arrives first.
 	eventCh, cancelSub := h.riverClient.Subscribe(
 		river.EventKindJobCompleted,
 		river.EventKindJobFailed,
@@ -166,6 +173,8 @@ func (h *HTTPHandlers) createSandbox(w http.ResponseWriter, r *http.Request) {
 
 	// Atomically create the sandbox row and enqueue the river job.
 	sandboxID := uuid.NewString()
+	doneCh, cancelDone := createDone.wait(sandboxID)
+	defer cancelDone()
 	tx, err := h.pool.Begin(r.Context())
 	if err != nil {
 		slog.Error("begin tx failed", "err", err)
@@ -193,6 +202,7 @@ func (h *HTTPHandlers) createSandbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	rec.Mark("db_insert_sandbox")
 	insertRes, err := h.riverClient.InsertTx(r.Context(), tx, CreateSandboxArgs{SandboxID: sandboxID}, nil)
 	if err != nil {
 		slog.Error("insert river job failed", "sandbox_id", sandboxID, "err", err)
@@ -200,18 +210,49 @@ func (h *HTTPHandlers) createSandbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	rec.Mark("river_insert")
 	if err := tx.Commit(r.Context()); err != nil {
 		slog.Error("commit tx failed", "sandbox_id", sandboxID, "err", err)
 		http.Error(w, sandboxpkg.ErrMsgCreateSandboxFailed, http.StatusInternalServerError)
 		return
 	}
+	rec.Mark("db_commit")
 
 	jobID := insertRes.Job.ID
+
+	respondCreated := func() {
+		sbx, fetchErr := h.sandboxRepo.GetByID(r.Context(), sandboxID)
+		if fetchErr != nil {
+			http.Error(w, sandboxpkg.ErrMsgFetchSandboxFailed, http.StatusInternalServerError)
+			return
+		}
+		rec.Mark("db_fetch")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(sbx)
+	}
+	respondCancelled := func(clusterFull bool) {
+		if clusterFull {
+			w.Header().Set("Retry-After", "30")
+			http.Error(w, "no worker capacity available", http.StatusServiceUnavailable)
+			return
+		}
+		http.Error(w, sandboxpkg.ErrMsgCreateSandboxFailed, http.StatusBadGateway)
+	}
 
 	for {
 		select {
 		case <-r.Context().Done():
 			slog.Warn("create sandbox request canceled", "sandbox_id", sandboxID, "err", r.Context().Err())
+			return
+		case out := <-doneCh:
+			rec.Mark("wait_job")
+			switch out {
+			case createRunning:
+				respondCreated()
+			default:
+				respondCancelled(out == createClusterFull)
+			}
 			return
 		case event, ok := <-eventCh:
 			if !ok {
@@ -225,32 +266,44 @@ func (h *HTTPHandlers) createSandbox(w http.ResponseWriter, r *http.Request) {
 
 			switch event.Kind {
 			case river.EventKindJobCompleted:
-				sbx, fetchErr := h.sandboxRepo.GetByID(r.Context(), sandboxID)
-				if fetchErr != nil {
-					http.Error(w, sandboxpkg.ErrMsgFetchSandboxFailed, http.StatusInternalServerError)
-					return
-				}
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusCreated)
-				_ = json.NewEncoder(w).Encode(sbx)
+				rec.Mark("wait_job")
+				recordJobTiming(rec, insertRes.Job, event.Job)
+				respondCreated()
 				return
 			case river.EventKindJobCancelled:
-				if jobFailedClusterFull(event.Job) {
-					w.Header().Set("Retry-After", "30")
-					http.Error(w, "no worker capacity available", http.StatusServiceUnavailable)
-					return
-				}
-				http.Error(w, sandboxpkg.ErrMsgCreateSandboxFailed, http.StatusBadGateway)
+				rec.Mark("wait_job")
+				recordJobTiming(rec, insertRes.Job, event.Job)
+				respondCancelled(jobFailedClusterFull(event.Job))
 				return
 			case river.EventKindJobFailed:
 				if event.Job.State != rivertype.JobStateDiscarded {
 					continue
 				}
+				rec.Mark("wait_job")
+				recordJobTiming(rec, insertRes.Job, event.Job)
 				http.Error(w, sandboxpkg.ErrMsgCreateSandboxFailed, http.StatusBadGateway)
 				return
 			}
 		}
 	}
+}
+
+// recordJobTiming splits the wait for the create job into what River's own
+// rows say: the queue wait (inserted to first attempt started), the attempts
+// (started to finalized, the retries' backoff included), and the lag until the
+// handler heard of the end. These overlap wait_job, they do not add to it. The
+// first two are differences of the database's clock. The last compares the
+// database's clock with this process's, so it is only as good as their
+// synchronisation.
+func recordJobTiming(rec *timing.Recorder, inserted, ended *rivertype.JobRow) {
+	if rec == nil || inserted == nil || ended == nil || ended.FinalizedAt == nil {
+		return
+	}
+	if at := ended.AttemptedAt; at != nil {
+		rec.Add("job_queue", at.Sub(inserted.CreatedAt))
+		rec.Add("job_run", ended.FinalizedAt.Sub(*at))
+	}
+	rec.Add("job_event_lag", time.Since(*ended.FinalizedAt))
 }
 
 // jobFailedClusterFull reports whether the job's last attempt failed because
@@ -277,6 +330,7 @@ func (h *HTTPHandlers) getSandboxByID(w http.ResponseWriter, r *http.Request) {
 	}
 
 	sbx, err := h.sandboxRepo.GetByID(r.Context(), id)
+	timing.FromContext(r.Context()).Mark("db_sandbox")
 	if err != nil {
 		if errors.Is(err, sandboxpkg.ErrNotFound) {
 			http.Error(w, sandboxpkg.ErrMsgNotFound, http.StatusNotFound)
@@ -306,6 +360,8 @@ func (h *HTTPHandlers) listSandboxes(w http.ResponseWriter, r *http.Request) {
 
 	// List all active workers in the database
 	workers, err := h.workerRepo.ListActive(r.Context())
+	rec := timing.FromContext(r.Context())
+	rec.Mark("db_workers")
 	if err != nil {
 		slog.Error("list workers failed", "err", err)
 		http.Error(w, "failed to list workers", http.StatusInternalServerError)
@@ -327,7 +383,7 @@ func (h *HTTPHandlers) listSandboxes(w http.ResponseWriter, r *http.Request) {
 			ctx, cancel := context.WithTimeout(r.Context(), listWorkerTimeout)
 			defer cancel()
 
-			client, err := NewClient(ctx, normalizeWorkerAddress(worker.Address, int32(worker.Port)))
+			client, err := WorkerClient(ctx, normalizeWorkerAddress(worker.Address, int32(worker.Port)))
 			if err != nil {
 				slog.Error("create worker gRPC client failed", "worker_id", worker.ID, "err", err)
 				return
@@ -354,6 +410,7 @@ func (h *HTTPHandlers) listSandboxes(w http.ResponseWriter, r *http.Request) {
 		}()
 	}
 	wg.Wait()
+	rec.Mark("workers")
 
 	sandboxes := make([]sandboxpkg.Sandbox, 0)
 	for _, s := range perWorker {
@@ -473,7 +530,10 @@ func (h *HTTPHandlers) exec(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	rec := timing.FromContext(r.Context())
+	rec.Mark("parse")
 	sandbox, err := h.sandboxRepo.GetByID(r.Context(), id)
+	rec.Mark("db_sandbox")
 	if err != nil {
 		if errors.Is(err, sandboxpkg.ErrNotFound) {
 			http.Error(w, sandboxpkg.ErrMsgNotFound, http.StatusNotFound)
@@ -493,12 +553,14 @@ func (h *HTTPHandlers) exec(w http.ResponseWriter, r *http.Request) {
 	}
 
 	worker, err := h.workerRepo.Get(r.Context(), *sandbox.WorkerID)
+	rec.Mark("db_worker")
 	if err != nil {
 		http.Error(w, sandboxpkg.ErrMsgNotFound, http.StatusInternalServerError)
 		return
 	}
 
-	client, err := NewClient(r.Context(), normalizeWorkerAddress(worker.Address, int32(worker.Port)))
+	client, err := WorkerClient(r.Context(), normalizeWorkerAddress(worker.Address, int32(worker.Port)))
+	rec.Mark("client_new")
 	if err != nil {
 		http.Error(w, sandboxpkg.ErrMsgNotFound, http.StatusInternalServerError)
 		return
@@ -507,7 +569,7 @@ func (h *HTTPHandlers) exec(w http.ResponseWriter, r *http.Request) {
 	defer client.Close()
 
 	// The exec request is proxied to the worker, which will handle the actual execution inside the sandbox.
-	resp, err := client.worker.ExecInSandbox(r.Context(), &workerv1.ExecInSandboxRequest{
+	resp, err := client.Exec(r.Context(), &workerv1.ExecInSandboxRequest{
 		SandboxId: sandbox.ID,
 		Argv:      body.Command,
 		Env:       body.Env,

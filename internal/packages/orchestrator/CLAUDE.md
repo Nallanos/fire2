@@ -16,6 +16,16 @@ Coordinates sandbox lifecycle across the API, River job queue, Firecracker worke
 - `Scheduler` — weighted random worker selection; `ChooseLeastUsedWorker` returns `ErrNoWorkerCandidates` when no healthy workers exist, `ErrClusterFull` when every active one is saturated. A worker's `cpu_usage` is the machine's load in **percent** (0 to 100), so the CPU ratio is `cpu_usage / 100` (`cpuUsageScale`), never divided by `cpu_budget`, which counts cores; `mem_usage` and `mem_budget` are both MiB, so memory is `mem_usage / mem_budget`. Dividing the percentage by the cores judged a 2-core worker full at 2% load.
 - `StrongRetryPolicy` — exponential backoff for the default queue (main job).
 
+## Latency: what the create and exec paths cost, and why
+
+Measured (see `docs/` of the profiling report, `report-profile.md`): workers are ~90 ms away from the orchestrator, so the number of round trips on a path is its latency.
+
+- **Connections to workers are pooled** (`WorkerClient`, `worker_pool.go`): a fresh gRPC connection costs 2.5 round trips before the answer, a pooled one 1. `Client.Close` is a no-op for a pooled client. A connection in `TRANSIENT_FAILURE` is replaced at the next `get`, so a worker that came back is tried at once (gRPC's own backoff is capped at 2 s). `NewClient` still opens a private connection.
+- `buildCandidates` asks the workers **in parallel**.
+- **The create handler does not wait for River's completion event alone.** River's batch completer writes a finished job every 250 ms when few finish (0–250 ms late). The job tells the waiting request itself (`createWaiters`, `create_outcome.go`, keyed by sandbox ID, in-process like River's subscription) and the handler takes whichever comes first; River's event remains the fallback for endings the signal does not cover (final failure that returns a plain error, a job River cancels).
+- `app.NewRiverClient` sets `FetchCooldown` 10 ms and `FetchPollInterval` 200 ms (River's defaults, 100 ms and 1 s, put a job 50 ms–1 s behind its insertion).
+- **Server-Timing**: the `/api/sandboxes` routes answer with a `Server-Timing` header (`ServerTiming` middleware, `internal/timing`): `auth`, `db_*`, `river_insert`, `wait_job`, and for exec/list the worker call split as `worker_*_net` (network + connection) and `worker.*` (the worker's own steps, from its `server-timing` gRPC trailer, see `worker.TimingInterceptor`). For a create, `job_queue`, `job_run`, `job_event_lag` come from the job row and overlap `wait_job`. The same steps are logged (`request timing`, `create_sandbox: job timing`, `worker call timing`) at debug level, at info above 250 ms (create job: failed or above 1 s).
+
 ## Job structure
 
 One River job (`create_sandbox`) drives the sandbox through the state machine. `Work()` reads the current status and executes the NEXT step only:
