@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -140,5 +141,32 @@ func TestNewFirecrackerVMRejectsUnknownKernelLog(t *testing.T) {
 	_, err := cfg.newFirecrackerVM(CreateInput{})
 	if err == nil || !strings.Contains(err.Error(), "FIRECRACKER_KERNEL_LOG") {
 		t.Fatalf("an unknown FIRECRACKER_KERNEL_LOG must fail the create, got %v", err)
+	}
+}
+
+func TestJailerLimits(t *testing.T) {
+	jc := &JailerConfig{Bin: "/usr/local/bin/jailer", ChrootBase: "/srv/jailer", CgroupRoot: "/sys/fs/cgroup", ParentCgroup: "fire2",
+		MemMarginMiB: 64, PidsMargin: 8, NoFile: 2048}
+	j := jc.jail("/usr/local/bin/firecracker", "11111111-1111-4111-8111-111111111111", 100003, 2, 512)
+	want := []string{"memory.max=603979776", "memory.swap.max=0", "cpu.max=200000 100000", "pids.max=13"}
+	if !reflect.DeepEqual(j.Cgroup, want) {
+		t.Errorf("limits = %v, want %v", j.Cgroup, want)
+	}
+	if j.UID != 100003 || j.NoFile != 2048 || j.Jailer != jc.Bin {
+		t.Errorf("jail = %+v", j)
+	}
+}
+
+func TestJailerFromEnv(t *testing.T) {
+	t.Setenv("FIRE2_JAILER", "")
+	jc := ConfigFromEnv().Jailer
+	if jc == nil || jc.Bin != "/usr/local/bin/jailer" || jc.ChrootBase != "/srv/jailer" || jc.ParentCgroup != "fire2" || jc.UIDBase != 100000 {
+		t.Errorf("defaults = %+v", jc)
+	}
+	for _, off := range []string{"off", "0"} {
+		t.Setenv("FIRE2_JAILER", off)
+		if ConfigFromEnv().Jailer != nil {
+			t.Errorf("FIRE2_JAILER=%s must turn the jailer off", off)
+		}
 	}
 }
