@@ -238,9 +238,15 @@ func consoleLimit() int64 {
 // copyConsole copies r into w until EOF, keeping at most limit bytes, then
 // keeps reading and drops the rest: Firecracker is never blocked by a full
 // pipe, whatever the log does. A write error (disk full...) also turns into
-// dropping. It must never panic: the shim must not die for a log line.
+// dropping. It must never panic: the shim must not die for a log line. Should
+// it panic anyway, the pipe is still drained to the end: a pipe nobody reads
+// fills up, and Firecracker would block on its next console write.
 func copyConsole(r io.Reader, w io.Writer, limit int64) {
-	defer func() { _ = recover() }()
+	defer func() {
+		if recover() != nil {
+			drainConsole(r)
+		}
+	}()
 	buf := make([]byte, 32<<10)
 	var kept, dropped int64
 	writing := true
@@ -276,6 +282,12 @@ func copyConsole(r io.Reader, w io.Writer, limit int64) {
 	if dropped > 0 {
 		slog.Warn("console output dropped", "kept_bytes", kept, "dropped_bytes", dropped)
 	}
+}
+
+// drainConsole reads r to the end and drops it: copyConsole's last resort.
+func drainConsole(r io.Reader) {
+	defer func() { _ = recover() }()
+	_, _ = io.Copy(io.Discard, r)
 }
 
 // exitCode follows the shell convention: 128+signal for a killed process.

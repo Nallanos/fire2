@@ -94,3 +94,39 @@ func TestFloodedConsoleIsCapped(t *testing.T) {
 		t.Errorf("firecracker.log = %d bytes, want about the cap %d", st.Size(), consoleCap)
 	}
 }
+
+type panickingWriter struct{}
+
+func (panickingWriter) Write(p []byte) (int, error) { panic("log writer broke") }
+
+// A panic while copying must not leave the pipe unread: Firecracker would
+// block once it is full.
+func TestCopyConsoleDrainsAfterAPanic(t *testing.T) {
+	r, pw, _ := os.Pipe()
+	done := make(chan struct{})
+	go func() { copyConsole(r, panickingWriter{}, 1<<20); close(done) }()
+	chunk := bytes.Repeat([]byte("z"), 64<<10)
+	wrote := make(chan error, 1)
+	go func() {
+		for range 64 { // 4 MiB, far more than a pipe holds
+			if _, err := pw.Write(chunk); err != nil {
+				wrote <- err
+				return
+			}
+		}
+		wrote <- pw.Close()
+	}()
+	select {
+	case err := <-wrote:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the writer is blocked: nobody drains the pipe after the panic")
+	}
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("copyConsole did not return after EOF")
+	}
+}
