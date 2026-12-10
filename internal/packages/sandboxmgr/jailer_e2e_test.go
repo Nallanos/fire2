@@ -18,6 +18,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -53,7 +54,11 @@ func e2eManager(t *testing.T, cfg Config) (*Manager, context.CancelFunc) {
 
 func e2eCreate(t *testing.T, m *Manager, id string) {
 	t.Helper()
-	if err := m.Create(CreateInput{ID: id, VcpuCount: 1, MemSizeMib: 256}); err != nil {
+	vcpus, _ := strconv.Atoi(os.Getenv("FIRE2_E2E_VCPU")) // default 1
+	if vcpus == 0 {
+		vcpus = 1
+	}
+	if err := m.Create(CreateInput{ID: id, VcpuCount: int32(vcpus), MemSizeMib: 256}); err != nil {
 		t.Fatalf("create %s: %v", id, err)
 	}
 }
@@ -700,3 +705,66 @@ func TestJailerLatency(t *testing.T) {
 }
 
 var _ = runtimeClient.IsSandboxID
+
+// TestJailerMeasureLimits is how memory.max's margin and pids.max were chosen:
+// it loads a guest (every page of its RAM, a burst of disk writes, many
+// commands at once) and reports the peaks of memory.current and pids.current
+// of the VM's cgroup. Not an assertion: read the log.
+func TestJailerMeasureLimits(t *testing.T) {
+	cfg := e2eConfig(t)
+	m, _ := e2eManager(t, cfg)
+	id := uuid.NewString()
+	e2eCleanup(t, cfg, id)
+	e2eCreate(t, m, id)
+	e2eExec(t, m, id)
+	read := func(f string) int64 { n, _ := strconv.ParseInt(cg(cfg, id, f), 10, 64); return n }
+	t.Logf("pids.current=%s memory.max=%s cpu.max=%s", cg(cfg, id, "pids.current"), cg(cfg, id, "memory.max"), cg(cfg, id, "cpu.max"))
+	t.Logf("idle: memory.current=%d MiB pids.current=%d", read("memory.current")>>20, read("pids.current"))
+	var peakMem, peakPids int64
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if v := read("memory.current"); v > peakMem {
+				peakMem = v
+			}
+			if v := read("pids.current"); v > peakPids {
+				peakPids = v
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}()
+	script := `dd if=/dev/zero of=/dev/shm/ram bs=1M count=100 2>/dev/null
+dd if=/dev/zero of=/var/tmp/disk$$ bs=1M count=200 conv=fsync 2>/dev/null
+cat /var/tmp/disk$$ > /dev/null
+for i in 1 2 3 4 5 6 7 8; do (dd if=/dev/zero of=/var/tmp/d$$_$i bs=1M count=10 conv=fsync 2>/dev/null &) ; done
+sleep 3; rm -f /var/tmp/disk$$ /var/tmp/d$$_*; free -m | head -2; exit 0`
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			defer cancel()
+			res, err := m.Exec(ctx, &Command{SandboxID: id, Argv: []string{"/bin/sh", "-c", script}, Env: map[string]string{"PATH": "/usr/local/bin:/usr/bin:/bin"}})
+			if err != nil || res.ExitCode != 0 || len(res.Stdout) == 0 {
+				t.Logf("workload: %v %+v", err, res)
+			}
+		}()
+	}
+	wg.Wait()
+	close(stop)
+	<-done
+	t.Logf("PEAK memory.current=%d MiB (guest 256 MiB) pids.current=%d threads; limits memory.max=%s pids.max=%s; memory.events: %s",
+		peakMem>>20, peakPids, cg(cfg, id, "memory.max"), cg(cfg, id, "pids.max"), strings.ReplaceAll(cg(cfg, id, "memory.events"), "\n", " "))
+	e2eExec(t, m, id) // still alive
+	if err := m.Remove(id); err != nil {
+		t.Fatal(err)
+	}
+}

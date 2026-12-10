@@ -41,3 +41,14 @@
     owner: root
     group: root
     mode: "0700"
+
+- name: Create the jailer's base directory
+  ansible.builtin.file:
+    path: "{{ firecracker_jailer_chroot_base }}"
+    state: directory
+    # Root only: each jail below it is built, and its sockets are reached, by
+    # the worker. The VMs never see this directory (they are chrooted in
+    # their own jail).
+    owner: root
+    group: root
+    mode: "0700"

@@ -42,9 +42,9 @@ type JailerConfig struct {
 const (
 	defaultMemMarginMiB = 64
 	defaultPidsMargin   = 8
-	// A Firecracker has 2 threads of its own (API, VMM) besides the main
-	// thread, plus one per vCPU.
-	fixedFirecrackerThreads = 3
+	// A Firecracker has 2 threads of its own (measured: 3 with one vCPU),
+	// plus one per vCPU.
+	fixedFirecrackerThreads = 2
 	defaultNoFile           = 2048
 )
 

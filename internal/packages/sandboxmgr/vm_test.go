@@ -148,7 +148,7 @@ func TestJailerLimits(t *testing.T) {
 	jc := &JailerConfig{Bin: "/usr/local/bin/jailer", ChrootBase: "/srv/jailer", CgroupRoot: "/sys/fs/cgroup", ParentCgroup: "fire2",
 		MemMarginMiB: 64, PidsMargin: 8, NoFile: 2048}
 	j := jc.jail("/usr/local/bin/firecracker", "11111111-1111-4111-8111-111111111111", 100003, 2, 512)
-	want := []string{"memory.max=603979776", "memory.swap.max=0", "cpu.max=200000 100000", "pids.max=13"}
+	want := []string{"memory.max=603979776", "memory.swap.max=0", "cpu.max=200000 100000", "pids.max=12"}
 	if !reflect.DeepEqual(j.Cgroup, want) {
 		t.Errorf("limits = %v, want %v", j.Cgroup, want)
 	}
