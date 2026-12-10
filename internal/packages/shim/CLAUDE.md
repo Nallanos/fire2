@@ -1,6 +1,6 @@
 # shim package (+ cmd/fire2-shim)
 
-Keeps a Firecracker VM alive independently of the worker. One `fire2-shim` process per VM, spawned detached by the worker (`Setsid`), direct parent of Firecracker. A worker crash, restart or redeploy leaves VMs running; the next worker re-attaches (`Attach`) instead of reaping them.
+Keeps a Firecracker VM alive independently of the worker. One `fire2-shim` process per VM, spawned detached by the worker (`Setsid`), direct parent of Firecracker (or of the jailer that execs it: same PID). A worker crash, restart or redeploy leaves VMs running; the next worker re-attaches (`Attach`) instead of reaping them.
 
 **Not** what restarts the worker: systemd does that. The shim does the opposite job, keeping VMs alive while the worker is gone.
 
@@ -12,13 +12,14 @@ Keeps a Firecracker VM alive independently of the worker. One `fire2-shim` proce
 | `shim.pid` | shim (atomic rename) | shim PID, read by `Attach` / `KillStale` |
 | `shim.sock` | shim | control socket, listened on before Firecracker starts |
 | `shim.exit` | shim (atomic rename) | Firecracker's exit code (`-1` if it never started), written before clients are told. Lets a worker that connects after the exit still learn it; removed by `Spawn` |
-| `firecracker.sock` | Firecracker | API, used by the worker for `GET /` (state) |
+| `jail.json` | worker (atomic rename) | how the VM runs under the jailer: UID, jail and cgroup paths, limits (`shim.Jail`). **Its absence marks a sandbox that predates the jailer.** The shim builds the jailer's command line from it; every worker incarnation finds the jail, cgroup and UID from it |
+| `firecracker.sock` | Firecracker | API, used by the worker for `GET /` (state). Under the jailer it is in the jail root (`Jail.Root()`), not here; so is `exec.sock`, and the jail's own `vm.json` copy is the one Firecracker reads |
 | `firecracker.log` | shim | Firecracker stdout/stderr, serial console included (truncated at each start) |
 | `shim.log` | worker | the shim's own stdout/stderr |
 
 ## Protocol
 
-A client connects to `shim.sock`; the shim writes exactly one line, `exited <code>\n`, when Firecracker exits (code 128+N if killed by signal N), then closes. **EOF without that line and without `shim.exit` = the shim died**, and the VM with it (`Pdeathsig`). The same code is also recorded in `shim.exit` first: if Firecracker exits before `Spawn` ever connects (a bad config does so in ~3ms), `Spawn` returns an already-done `Handle` carrying that code instead of an error. No `shim.exit` and no socket = the shim itself died. To stop the VM: `SIGTERM` to the shim, which forwards it to Firecracker and sends `SIGKILL` after 3s. Keep this backward compatible: old shims keep running across worker upgrades.
+A client connects to `shim.sock`; the shim writes exactly one line, `exited <code>\n`, when Firecracker exits (code 128+N if killed by signal N), then closes. **EOF without that line and without `shim.exit` = the shim died**, and its VM with it (`Pdeathsig`) when it predates the jailer; a jailed VM is killed through its cgroup by the `Handle` that sees the shim die, or by `Recover`/`KillStale` if no worker was watching. The same code is also recorded in `shim.exit` first: if Firecracker exits before `Spawn` ever connects (a bad config does so in ~3ms), `Spawn` returns an already-done `Handle` carrying that code instead of an error. No `shim.exit` and no socket = the shim itself died. To stop the VM: `SIGTERM` to the shim, which forwards it to Firecracker and sends `SIGKILL` after 3s; under the jailer it sends `SIGKILL` at once and writes `1` to the VM's `cgroup.kill` (a PID 1 of a PID namespace ignores a SIGTERM from an ancestor namespace, so a forwarded SIGTERM would be lost). Keep this backward compatible: old shims keep running across worker upgrades.
 
 A connection can also drop **unanswered**: one still in the socket's queue (`Dial` succeeded, `Accept` not run) when the shim, done telling its clients, closes its listener. The line never comes, but `shim.exit` was written before the shim told anyone (and `Spawn` removes the previous one), so:
 
@@ -27,11 +28,13 @@ A connection can also drop **unanswered**: one still in the socket's queue (`Dia
 
 ## Invariants
 
-- Firecracker runs with `Pdeathsig: SIGKILL`, started from a goroutine that `LockOSThread`s for its whole life (Pdeathsig follows the forking *thread*). A VM never outlives its shim, so the worker can never lose track of one.
+- **The VM's cgroup, not Pdeathsig, is what ties a jailed VM to its shim's lifetime.** The kernel clears `Pdeathsig` when the jailer changes UID/GID (prctl(2)): killing the shim leaves Firecracker running, adopted by init. So everything that used to count on "killing the shim kills the VM" kills the cgroup (`Jail.KillCgroup`): `Handle.Stop` (fallback and final check: it returns only once the cgroup is empty), `Handle.read` (shim died while the worker watched), `KillStale`, the shim itself on a signal and after Firecracker's exit. `Pdeathsig` (set on a `LockOSThread`ed goroutine, since it follows the forking *thread*) is still set: it covers the instants before the jailer drops privileges, and a VM without a jail.
+- The jailer is started with `CLONE_NEWPID|CLONE_NEWNET` (not `--new-pid-ns`/`--daemonize`, which fork and make the shim believe the VM died): it is PID 1 of the new namespace, then execs Firecracker, same PID, still the shim's child.
+- A jail is rebuilt from scratch before every spawn (the jailer fails on a used one): see `runtime.Client.Spawn`.
 - The shim is never given Pdeathsig: it must outlive the worker.
 - `Attach` and `KillStale` check `/proc/<pid>/cmdline` (`fire2-shim ... -dir <dir>`): a recycled PID is never mistaken for a shim.
 - Standard library + `x/sys` only (and `cmd/fire2-shim` also links `internal/logging`, itself standard library only). This is the process that must never crash: `cmd/fire2-shim/main_test.go` runs `go list -deps` and fails on any other package, so importing `internal/app` for its logger, which dragged River, pgx, chi, gRPC and the orchestrator into every shim, cannot come back unnoticed.
 
 ## Tests
 
-The test binary doubles as the shim and as a fake Firecracker (`FIRE2_SHIM_TEST_HELPER=1`, role picked from argv), so the real process tree, signals and Pdeathsig are exercised without root or KVM. The fake writes `fc.pid` atomically and `fcPid` waits for a valid PID: an empty read is PID 0, which every liveness check takes for "gone". Race-prone paths (the dropped connection, `Attach` after the exit) have deterministic tests (`TestWaitFallsBackToTheExitFile`, `TestAttachRefusesAShimWhoseVMExited`); under CPU load, check the lot with `go test -count=40` while `nproc` busy loops run. Same trick in `internal/packages/runtime` for the worker-side end-to-end test (`TestVMSurvivesTheWorker`).
+The test binary doubles as the shim and as a fake Firecracker (`FIRE2_SHIM_TEST_HELPER=1`, role picked from argv), so the real process tree, signals and Pdeathsig are exercised without root or KVM. `jail_test.go` covers the jailer side without root: command line, paths, `jail.json`, `cgroup.kill` and its fallback (a fake cgroup directory), and a `Handle` that kills the cgroup when its shim dies. The jailer itself (namespaces, cgroup, real VM) is covered by `sandboxmgr`'s `jailer_e2e` tests. The fake writes `fc.pid` atomically and `fcPid` waits for a valid PID: an empty read is PID 0, which every liveness check takes for "gone". Race-prone paths (the dropped connection, `Attach` after the exit) have deterministic tests (`TestWaitFallsBackToTheExitFile`, `TestAttachRefusesAShimWhoseVMExited`); under CPU load, check the lot with `go test -count=40` while `nproc` busy loops run. Same trick in `internal/packages/runtime` for the worker-side end-to-end test (`TestVMSurvivesTheWorker`).

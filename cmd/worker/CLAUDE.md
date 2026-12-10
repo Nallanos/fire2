@@ -30,13 +30,19 @@ The worker holds **no database credentials**. It first calls `OrchestratorServic
 | `FIRECRACKER_KERNEL_LOG` | `quiet` (errors only on the serial console; `verbose`: the whole kernel log, to debug a boot) |
 | `FIRE2_THINPOOL_CONF` | `/etc/fire2/thinpool.conf` (dm-thin pool settings, see `internal/packages/thin`) |
 | `FIRE2_SHIM_PATH` | `/opt/fire2/fire2-shim` (one per VM, see `internal/packages/shim`) |
-| `FIRECRACKER_BIN` | `/usr/local/bin/firecracker` (run by the shim) |
+| `FIRECRACKER_BIN` | `/usr/local/bin/firecracker` (copied into each VM's jail by the jailer; its file name, `firecracker`, is part of the jail's path) |
+| `FIRE2_JAILER` | on; `off` (or `0`) runs VMs unconfined, with a warning: local dev and tests only |
+| `FIRE2_JAILER_BIN` | `/usr/local/bin/jailer` |
+| `FIRE2_JAILER_CHROOT_BASE` | `/srv/jailer` (jails: `<base>/firecracker/<id>/root`; root only, no `nodev`, same filesystem as `FIRECRACKER_IMAGE_DIR` to hard-link the kernel) |
+| `FIRE2_JAILER_CGROUP` | `fire2` (each VM's cgroup: `/sys/fs/cgroup/fire2/<id>`) |
+| `FIRE2_JAILER_UID_BASE`, `_UID_COUNT` | `100000`, `4096` (one UID per live VM) |
+| `FIRE2_JAILER_MEM_MARGIN_MIB`, `_PIDS_MARGIN` | `64`, `8` (what a VM's cgroup may use above guest memory / its own threads; see docs/ARCHITECTURE.md) |
 
 One worker process runs per host (systemd unit `fire2-worker`), **as root**: it drives device-mapper itself, with no sudo or helper script on the sandbox creation path. It owns every sandbox on the host, so a second process is refused at startup by the base dir lock. Its gRPC API is not authenticated (bound to the private address only) and a sandbox ID becomes a path it creates and removes recursively as root, so every entry point refuses an ID that is not a UUID (`InvalidArgument`).
 
 ## VMs outlive the worker
 
-systemd runs the unit with `KillMode=process`: stopping or restarting the worker leaves the shims and their VMs running, and the next worker re-attaches to them. To stop every VM (maintenance), stop the service and run `worker -reap-all` (takes the base dir lock, so it refuses to run next to a live worker), or reboot.
+systemd runs the unit with `KillMode=process`: stopping or restarting the worker leaves the shims and their VMs running, and the next worker re-attaches to them. To stop every VM (maintenance), stop the service and run `worker -reap-all` (takes the base dir lock, so it refuses to run next to a live worker), or reboot. Under the jailer a VM does not die with its shim (the kernel clears `Pdeathsig` when the jailer changes UID): `-reap-all` and `Recover` kill each VM through its cgroup (`cgroup.kill`), and also remove the jails and cgroups that have no sandbox directory left.
 
 ## When the worker gave up on its heartbeats (exit 78)
 
