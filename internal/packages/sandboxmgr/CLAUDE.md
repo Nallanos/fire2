@@ -15,7 +15,7 @@ Owns every sandbox hosted by a worker. The worker (`internal/packages/worker`) g
 
 ## States
 
-`State` is the proto `SandboxState`: `STARTING`, `RUNNING`, `PAUSED`, `UNKNOWN` (process alive, API query failed), `DEAD` (`Wait()` returned: the shim reported Firecracker's exit, or the shim itself died, taking the VM with it). DEAD is final. It is a worker-side state, not a Firecracker one.
+`State` is the proto `SandboxState`: `STARTING`, `RUNNING`, `PAUSED`, `UNKNOWN` (process alive, API query failed), `DEAD` (`Wait()` returned: the shim reported Firecracker's exit, or the shim itself died: a jailed VM is then killed through its cgroup, one that predates the jailer dies with its shim). DEAD is final. It is a worker-side state, not a Firecracker one.
 
 A Service reports a state only when it differs from the last one (diff-only). The Manager records it for `Snapshot()` (heartbeat inventory) and pushes a `StateChange` on `Events()` without blocking — a full buffer drops the change; the heartbeat is the guarantee.
 
