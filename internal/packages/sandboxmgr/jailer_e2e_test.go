@@ -768,3 +768,41 @@ sleep 3; rm -f /var/tmp/disk$$ /var/tmp/d$$_*; free -m | head -2; exit 0`
 		t.Fatal(err)
 	}
 }
+
+// TestJailerHold creates FIRE2_E2E_HOLD VMs (default 2), prints their IDs, keeps
+// them alive until the file FIRE2_E2E_RELEASE exists, then removes them through
+// the Manager. It lets an external checker (check-isolation.sh) inspect live
+// VMs started by the real code path, and their removal.
+func TestJailerHold(t *testing.T) {
+	release := os.Getenv("FIRE2_E2E_RELEASE")
+	if release == "" {
+		t.Skip("FIRE2_E2E_RELEASE not set")
+	}
+	cfg := e2eConfig(t)
+	m, _ := e2eManager(t, cfg)
+	n, _ := strconv.Atoi(os.Getenv("FIRE2_E2E_HOLD"))
+	if n == 0 {
+		n = 2
+	}
+	var ids []string
+	for range n {
+		id := uuid.NewString()
+		e2eCleanup(t, cfg, id)
+		e2eCreate(t, m, id)
+		e2eExec(t, m, id)
+		ids = append(ids, id)
+	}
+	fmt.Println("HOLDING", strings.Join(ids, " "))
+	for {
+		if _, err := os.Stat(release); err == nil {
+			break
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	for _, id := range ids {
+		if err := m.Remove(id); err != nil {
+			t.Errorf("remove %s: %v", id, err)
+		}
+	}
+	fmt.Println("REMOVED")
+}
