@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -27,6 +28,9 @@ type Handle struct {
 	dir  string
 	pid  int
 	conn net.Conn
+	jail *Jail // nil for a VM that predates the jailer
+
+	closed atomic.Bool // Close was called: a dropped connection is not a dead shim
 
 	done chan struct{} // closed once the shim reported the exit, or died
 	code int           // Firecracker's exit code, valid after done
@@ -117,7 +121,10 @@ func Attach(dir string) (*Handle, error) {
 }
 
 func newHandle(dir string, pid int, conn net.Conn) *Handle {
-	h := &Handle{dir: dir, pid: pid, conn: conn, done: make(chan struct{})}
+	// An unreadable file is treated as no jail: Stop and KillStale then rely
+	// on the shim alone, as before the jailer.
+	jail, _ := ReadJail(dir)
+	h := &Handle{dir: dir, pid: pid, conn: conn, jail: jail, done: make(chan struct{})}
 	go h.read()
 	return h
 }
@@ -148,7 +155,16 @@ func (h *Handle) read() {
 		return
 	}
 	h.code, h.err = -1, err
+	// The shim died, and under the jailer its VM does not die with it (the
+	// kernel clears Pdeathsig when the jailer drops privileges): kill it
+	// through its cgroup, so the VM this handle reports gone is gone.
+	if h.jail != nil && !h.closed.Load() {
+		_ = h.jail.Kill(killWait)
+	}
 }
+
+// killWait bounds how long a cgroup kill is waited for.
+const killWait = 5 * time.Second
 
 // Pid is the shim's PID.
 func (h *Handle) Pid() int { return h.pid }
@@ -169,12 +185,13 @@ func (h *Handle) Wait(ctx context.Context) (int, error) {
 }
 
 // Stop asks the shim to stop the VM (SIGTERM), and kills the shim if the VM
-// is not gone after grace, which kills the VM too. It returns once the VM is
-// gone.
+// is not gone after grace, then the VM's cgroup (under the jailer a VM does
+// not die with its shim). It returns once the VM is gone: for a jailed VM,
+// once its cgroup is empty.
 func (h *Handle) Stop(grace time.Duration) error {
 	select {
 	case <-h.done:
-		return nil
+		return h.confirmGone()
 	default:
 	}
 	if err := syscall.Kill(h.pid, syscall.SIGTERM); err != nil && !errors.Is(err, syscall.ESRCH) {
@@ -182,18 +199,32 @@ func (h *Handle) Stop(grace time.Duration) error {
 	}
 	select {
 	case <-h.done:
-		return nil
+		return h.confirmGone()
 	case <-time.After(grace):
 	}
 	if err := syscall.Kill(h.pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
 		return fmt.Errorf("kill shim %d: %w", h.pid, err)
 	}
+	if h.jail != nil {
+		if err := h.jail.KillCgroup(); err != nil {
+			return err
+		}
+	}
 	select {
 	case <-h.done:
-		return nil
+		return h.confirmGone()
 	case <-time.After(2 * time.Second):
 		return fmt.Errorf("shim %d still connected after SIGKILL", h.pid)
 	}
+}
+
+// confirmGone is Stop's last word: a jailed VM is gone when its cgroup is
+// empty, not when its shim says so.
+func (h *Handle) confirmGone() error {
+	if h.jail == nil {
+		return nil
+	}
+	return h.jail.Kill(killWait)
 }
 
 // Close drops the connection without touching the VM: the shim keeps it
@@ -202,20 +233,24 @@ func (h *Handle) Close() error {
 	if h.conn == nil {
 		return nil // the VM was already gone when Spawn returned: never connected
 	}
+	h.closed.Store(true)
 	return h.conn.Close()
 }
 
-// KillStale kills dir's shim if one is still running, which kills its VM
-// (Pdeathsig). For reaping a sandbox nobody can attach to.
+// KillStale kills dir's shim if one is still running, and its VM: through its
+// cgroup under the jailer, by Pdeathsig for a VM that predates it. It returns
+// once a jailed VM is gone. For reaping a sandbox nobody can attach to.
 func KillStale(dir string) error {
-	pid, err := readPid(dir)
-	if err != nil || !isShimOf(pid, dir) {
+	if pid, err := readPid(dir); err == nil && isShimOf(pid, dir) {
+		if err := syscall.Kill(pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+			return fmt.Errorf("kill shim %d: %w", pid, err)
+		}
+	}
+	jail, err := ReadJail(dir)
+	if err != nil || jail == nil {
 		return nil
 	}
-	if err := syscall.Kill(pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
-		return fmt.Errorf("kill shim %d: %w", pid, err)
-	}
-	return nil
+	return jail.Kill(killWait)
 }
 
 func readPid(dir string) (int, error) {
