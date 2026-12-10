@@ -14,7 +14,7 @@ Keeps a Firecracker VM alive independently of the worker. One `fire2-shim` proce
 | `shim.exit` | shim (atomic rename) | Firecracker's exit code (`-1` if it never started), written before clients are told. Lets a worker that connects after the exit still learn it; removed by `Spawn` |
 | `jail.json` | worker (atomic rename) | how the VM runs under the jailer: UID, jail and cgroup paths, limits (`shim.Jail`). **Its absence marks a sandbox that predates the jailer.** The shim builds the jailer's command line from it; every worker incarnation finds the jail, cgroup and UID from it |
 | `firecracker.sock` | Firecracker | API, used by the worker for `GET /` (state). Under the jailer it is in the jail root (`Jail.Root()`), not here; so is `exec.sock`, and the jail's own `vm.json` copy is the one Firecracker reads |
-| `firecracker.log` | shim | Firecracker stdout/stderr, serial console included (truncated at each start) |
+| `firecracker.log` | shim | Firecracker's stdout/stderr, serial console included: the first 8 MiB after each start (the file is truncated at each start), then a one-line marker; the rest is dropped. See "Console" |
 | `shim.log` | worker | the shim's own stdout/stderr |
 
 ## Protocol
@@ -25,6 +25,15 @@ A connection can also drop **unanswered**: one still in the socket's queue (`Dia
 
 - `Handle.read` (EOF or an unreadable line) takes the code of `shim.exit` when it exists, with no error; only a missing file means the shim died;
 - `Attach` returns `ErrShimGone` when `shim.exit` exists: the VM is over, the shim is only finishing, and a connection made now may never be answered. `runtime.Attach` fails, `Manager.Recover` reaps the sandbox, and the first inventory has the orchestrator mark it lost.
+
+## Console
+
+Firecracker's stdout and stderr (its own log and the guest's serial console) go into a **pipe**, not into a file: the shim copies it into `firecracker.log` (`copyConsole`), keeping the first `consoleCap` (8 MiB; `FIRE2_SHIM_CONSOLE_CAP` overrides it, for tests only) bytes, then writes a one-line marker and keeps **reading and dropping**: Firecracker is never blocked by a full pipe. A write error on the log (disk full...) turns into dropping too, and `copyConsole` recovers from any panic: a log line must never kill the shim. Stdin is a closed pipe (no `/dev/null` opened on the host). So Firecracker holds no descriptor to a host file outside its jail, and a guest flooding `ttyS0` costs at most 8 MiB of disk.
+
+- This applies to **every** shim of this version, jailed or not: one code path, and the disk is as much at risk without the jailer. Shims of earlier versions keep writing straight into the file (nothing to migrate: they are untouched processes).
+- The shim reports Firecracker's exit only after the copier has drained the pipe (2 s at most), so the log holds the last lines.
+- **If the shim dies, the pipe breaks** and Firecracker's next write fails. Observed (`TestJailerBrokenConsolePipe`): the process stays alive but stops answering on its API (the SIGPIPE handler of Firecracker tries to log into the broken pipe and hangs, same as SIGXFSZ on a full file), so nothing relies on it: the VM is killed through its cgroup like in every shim-death case (B2: the worker's `Handle`; B3: `Recover`).
+- `RLIMIT_FSIZE` of the jail (64 MiB) stays as a backstop; the 8 MiB cap keeps the console far from it.
 
 ## Invariants
 

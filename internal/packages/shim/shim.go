@@ -29,7 +29,7 @@ const (
 	PidFile     = "shim.pid"         // the shim's PID
 	SocketFile  = "shim.sock"        // the shim's control socket
 	APISocket   = "firecracker.sock" // Firecracker's API socket
-	VMLogFile   = "firecracker.log"  // Firecracker's stdout/stderr (serial console)
+	VMLogFile   = "firecracker.log"  // Firecracker's stdout/stderr (serial console), copied by the shim up to a cap
 	ShimLogFile = "shim.log"         // the shim's own stdout/stderr
 )
 

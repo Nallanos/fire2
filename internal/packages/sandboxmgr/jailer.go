@@ -39,9 +39,8 @@ type JailerConfig struct {
 	// NoFile is RLIMIT_NOFILE of Firecracker.
 	NoFile int
 	// FSizeBytes is RLIMIT_FSIZE of Firecracker (FIRE2_JAILER_FSIZE_MIB): the
-	// largest regular file it can write. The guest's console goes to firecracker.log on the host through
-	// an inherited descriptor, so a guest flooding its serial port would
-	// otherwise fill the host's disk.
+	// largest regular file it can write. A backstop: the console, the only file
+	// output it had, goes through a pipe the shim caps (shim.consoleCap).
 	FSizeBytes int64
 }
 

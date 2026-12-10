@@ -4,6 +4,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"sync"
 	"syscall"
 	"time"
@@ -155,6 +157,24 @@ func runFirecracker(dir, firecracker string, jail *Jail, procCh chan<- *os.Proce
 		return
 	}
 	defer logFile.Close()
+	// Firecracker's stdout and stderr (the guest's console, its own log) go
+	// through a pipe the shim copies into the log file, up to a cap: Firecracker
+	// holds no descriptor to a file of the host, and a guest flooding its
+	// console cannot fill the host's disk. Stdin is a closed pipe, not /dev/null.
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		startErr <- fmt.Errorf("pipe: %w", err)
+		return
+	}
+	defer outR.Close()
+	inR, inW, err := os.Pipe()
+	if err != nil {
+		outW.Close()
+		startErr <- fmt.Errorf("pipe: %w", err)
+		return
+	}
+	inW.Close()
+	defer inR.Close()
 
 	var cmd *exec.Cmd
 	attr := &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
@@ -169,18 +189,93 @@ func runFirecracker(dir, firecracker string, jail *Jail, procCh chan<- *os.Proce
 		cmd = exec.Command(firecracker, "--api-sock", apiSock, "--config-file", Path(dir, ConfigFile))
 	}
 	cmd.Dir = dir
-	cmd.Stdout = logFile
-	cmd.Stderr = logFile
+	cmd.Stdin = inR
+	cmd.Stdout = outW
+	cmd.Stderr = outW
 	cmd.SysProcAttr = attr
-	if err := cmd.Start(); err != nil {
+	err = cmd.Start()
+	outW.Close() // Firecracker holds the only write end: EOF means it is gone
+	if err != nil {
 		startErr <- fmt.Errorf("start firecracker: %w", err)
 		return
 	}
+	copied := make(chan struct{})
+	go func() {
+		defer close(copied)
+		copyConsole(outR, logFile, consoleLimit())
+	}()
 	startErr <- nil
 	procCh <- cmd.Process
 
 	err = cmd.Wait()
+	// The log is complete before the exit is reported: a worker that reads it
+	// on seeing the exit finds the last lines. Bounded: nothing but Firecracker
+	// holds the pipe, but the shim must never wait for ever.
+	select {
+	case <-copied:
+	case <-time.After(2 * time.Second):
+	}
 	exitCh <- exitCode(err)
+}
+
+// consoleCap is how much of Firecracker's output reaches firecracker.log: the
+// first consoleCap bytes after the start. A sandbox's console is a few KB; a
+// verbose kernel boot log ~100 KB. The rest is read and thrown away. It stays
+// well under the jail's RLIMIT_FSIZE (64 MiB by default), kept as a backstop.
+const consoleCap = 8 << 20
+
+// consoleCapEnv overrides consoleCap (bytes). For tests: an emulated UART moves
+// a few KB/s, too slow to reach 8 MiB.
+const consoleCapEnv = "FIRE2_SHIM_CONSOLE_CAP"
+
+func consoleLimit() int64 {
+	if n, err := strconv.ParseInt(os.Getenv(consoleCapEnv), 10, 64); err == nil && n > 0 {
+		return n
+	}
+	return consoleCap
+}
+
+// copyConsole copies r into w until EOF, keeping at most limit bytes, then
+// keeps reading and drops the rest: Firecracker is never blocked by a full
+// pipe, whatever the log does. A write error (disk full...) also turns into
+// dropping. It must never panic: the shim must not die for a log line.
+func copyConsole(r io.Reader, w io.Writer, limit int64) {
+	defer func() { _ = recover() }()
+	buf := make([]byte, 32<<10)
+	var kept, dropped int64
+	writing := true
+	for {
+		n, err := r.Read(buf)
+		if n > 0 && writing {
+			chunk := buf[:n]
+			truncated := false
+			if room := limit - kept; int64(len(chunk)) >= room {
+				chunk, truncated = chunk[:room], true
+			}
+			if len(chunk) > 0 {
+				m, werr := w.Write(chunk)
+				kept += int64(m)
+				if werr != nil {
+					writing = false
+				}
+			}
+			if truncated {
+				writing = false
+				_, _ = io.WriteString(w, "\n[fire2-shim: console output truncated here, the rest is dropped]\n")
+			}
+			if !writing {
+				dropped += int64(n - len(chunk))
+			}
+		} else if n > 0 {
+			dropped += int64(n)
+		}
+		if err != nil {
+			break
+		}
+	}
+	if dropped > 0 {
+		slog.Warn("console output dropped", "kept_bytes", kept, "dropped_bytes", dropped)
+	}
 }
 
 // exitCode follows the shell convention: 128+signal for a killed process.

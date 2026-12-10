@@ -807,80 +807,121 @@ func TestJailerHold(t *testing.T) {
 	fmt.Println("REMOVED")
 }
 
-// TestJailerA14ConsoleFlood: a guest that floods its serial console cannot
-// make firecracker.log (on the host) outgrow RLIMIT_FSIZE. What becomes of the
-// VM is observed and logged; it must be removable (B1).
-func TestJailerA14ConsoleFlood(t *testing.T) {
+// TestJailerA15ConsoleFlood: the shim owns the console. A guest that floods its
+// serial port gets firecracker.log stopped at the shim's cap, and keeps working:
+// exec answers during and after the flood, Firecracker is RUNNING, not wedged.
+// No descriptor of Firecracker points to a host file outside its jail. RLIMIT_FSIZE
+// (A14) stays as a backstop, untouched here.
+func TestJailerA15ConsoleFlood(t *testing.T) {
 	cfg := e2eConfig(t)
-	// The emulated UART moves ~5-20 KB/s on the devbox: 64 MiB would take
-	// close to an hour. The mechanism is the same with a 256 KiB limit.
-	cfg.Jailer.FSizeBytes = 256 << 10
+	// The emulated UART moves ~5-20 KB/s on the devbox: the 8 MiB cap would
+	// take most of an hour. The mechanism is the same with a 256 KiB cap.
+	const capBytes = 256 << 10
+	t.Setenv("FIRE2_SHIM_CONSOLE_CAP", strconv.Itoa(capBytes))
 	m, _ := e2eManager(t, cfg)
 	id := uuid.NewString()
 	e2eCleanup(t, cfg, id)
 	e2eCreate(t, m, id)
 	e2eExec(t, m, id)
 	pid := fcPID(t, cfg, id)
-	lim, _ := os.ReadFile(fmt.Sprintf("/proc/%d/limits", pid))
-	for _, l := range strings.Split(string(lim), "\n") {
-		if strings.HasPrefix(l, "Max file size") {
-			t.Logf("A14 limit: %s", strings.Join(strings.Fields(l), " "))
+
+	// No fd of Firecracker to a regular file or directory outside its jail.
+	jailRoot := cfg.Jailer.jail(cfg.FirecrackerPath, id, 0, 1, 256).Root()
+	fds, _ := os.ReadDir(fmt.Sprintf("/proc/%d/fd", pid))
+	for _, fd := range fds {
+		target, _ := os.Readlink(fmt.Sprintf("/proc/%d/fd/%s", pid, fd.Name()))
+		var st syscall.Stat_t
+		_ = syscall.Stat(fmt.Sprintf("/proc/%d/fd/%s", pid, fd.Name()), &st)
+		kind := st.Mode & syscall.S_IFMT
+		t.Logf("A15 fd %s -> %s (mode %o)", fd.Name(), target, kind)
+		if (kind == syscall.S_IFREG || kind == syscall.S_IFDIR) && !strings.HasPrefix(target, jailRoot) {
+			t.Errorf("A15: fd %s is a host file or directory outside the jail: %s", fd.Name(), target)
 		}
 	}
+
 	logPath := filepath.Join(cfg.BaseDir, id, shim.VMLogFile)
+	floodDone := make(chan struct{})
 	go func() {
+		defer close(floodDone)
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		defer cancel()
-		res, err := m.Exec(ctx, &Command{SandboxID: id, Argv: []string{"/bin/sh", "-c", "systemctl stop serial-getty@ttyS0.service; yes flood > /dev/ttyS0"}, Env: map[string]string{"PATH": "/usr/bin:/bin"}})
+		res, err := m.Exec(ctx, &Command{SandboxID: id, Argv: []string{"/bin/sh", "-c", "systemctl stop serial-getty@ttyS0.service; head -c 3000000 /dev/zero | tr '\\0' 'f' | fold -w 100 > /dev/ttyS0"}, Env: map[string]string{"PATH": "/usr/bin:/bin"}})
 		t.Logf("flood exec ended: err=%v exit=%d stderr=%q", err, res.ExitCode, res.Stderr)
 	}()
 	var maxSize int64
+	execsDuring := 0
 	start := time.Now()
-	dead := false
-	for time.Since(start) < 90*time.Second {
+	capped := false
+	for time.Since(start) < 4*time.Minute {
 		if st, err := os.Stat(logPath); err == nil && st.Size() > maxSize {
 			maxSize = st.Size()
 		}
-		for _, e := range m.Snapshot() {
-			if e.SandboxId == id && e.State == StateDead {
-				dead = true
-			}
+		// exec during the flood
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		res, err := m.Exec(ctx, &Command{SandboxID: id, Argv: []string{"echo", "ok"}, Env: map[string]string{"PATH": "/usr/bin:/bin"}})
+		cancel()
+		if err != nil || string(res.Stdout) != "ok\n" {
+			t.Fatalf("A15: exec during the flood failed after %s: %v %q", time.Since(start), err, res.Stdout)
 		}
-		if dead && time.Since(start) > 2*time.Second {
+		execsDuring++
+		if maxSize >= capBytes {
+			capped = true
+			select {
+			case <-floodDone:
+			default:
+				continue
+			}
 			break
 		}
-		time.Sleep(100 * time.Millisecond)
+		time.Sleep(time.Second)
 	}
-	exit, _ := os.ReadFile(filepath.Join(cfg.BaseDir, id, shim.ExitFile))
+	if !capped {
+		t.Fatalf("A15: the flood never reached the cap (log %d bytes)", maxSize)
+	}
+	<-floodDone
+	time.Sleep(time.Second)
 	st := "?"
 	for _, e := range m.Snapshot() {
 		if e.SandboxId == id {
 			st = e.State.String()
 		}
 	}
-	for _, p := range cgroupPIDs(cfg, id) {
-		tasks, _ := os.ReadDir(fmt.Sprintf("/proc/%d/task", p))
-		for _, tk := range tasks {
-			comm, _ := os.ReadFile(fmt.Sprintf("/proc/%d/task/%s/comm", p, tk.Name()))
-			stat, _ := os.ReadFile(fmt.Sprintf("/proc/%d/task/%s/stat", p, tk.Name()))
-			wchan, _ := os.ReadFile(fmt.Sprintf("/proc/%d/task/%s/wchan", p, tk.Name()))
-			f := strings.Fields(string(stat[strings.LastIndex(string(stat), ")")+1:]))
-			t.Logf("A14: thread %s %s state=%s wchan=%s", tk.Name(), strings.TrimSpace(string(comm)), f[0], wchan)
-		}
+	e2eExec(t, m, id) // after the flood
+	final, _ := os.Stat(logPath)
+	tail, _ := exec.Command("tail", "-c", "160", logPath).Output()
+	t.Logf("A15: firecracker.log final %d bytes (cap %d), peak %d; %d execs answered during the flood; state after: %s; exec after the flood: ok; log tail: %q",
+		final.Size(), capBytes, maxSize, execsDuring, st, tail)
+	if final.Size() > capBytes+200 {
+		t.Errorf("A15: firecracker.log is %d bytes, over the cap %d", final.Size(), capBytes)
 	}
-	probeCtx, probeCancel := context.WithTimeout(context.Background(), 15*time.Second)
-	res, probeErr := m.Exec(probeCtx, &Command{SandboxID: id, Argv: []string{"echo", "ok"}, Env: map[string]string{"PATH": "/usr/bin:/bin"}})
-	probeCancel()
-	t.Logf("A14: firecracker.log peaked at %d bytes (limit %d); state=%s dead=%v shim.exit=%q cgroup=%v; exec after the flood: err=%v out=%q",
-		maxSize, cfg.Jailer.FSizeBytes, st, dead, exit, cgroupPIDs(cfg, id), probeErr, res.Stdout)
-	if maxSize > cfg.Jailer.FSizeBytes {
-		t.Errorf("A14: firecracker.log grew to %d bytes, over the limit", maxSize)
-	}
-	if st, _ := os.Stat(logPath); st != nil && st.Size() > cfg.Jailer.FSizeBytes {
-		t.Errorf("A14: firecracker.log is %d bytes at the end", st.Size())
+	if st != StateRunning.String() {
+		t.Errorf("A15: state after the flood is %s, want RUNNING", st)
 	}
 	if err := m.Remove(id); err != nil {
 		t.Fatal(err)
 	}
 	assertB1(t, cfg, id)
+}
+
+// TestJailerBrokenConsolePipe observes what Firecracker does when its console
+// pipe is broken (the shim was killed and no worker watches): an API request
+// makes it log, i.e. write to the pipe. Documents the result; the VM is reaped
+// either way (B3).
+func TestJailerBrokenConsolePipe(t *testing.T) {
+	cfg := e2eConfig(t)
+	id := uuid.NewString()
+	e2eCleanup(t, cfg, id)
+	startWorker(t, nil, id)()
+	time.Sleep(200 * time.Millisecond)
+	pid := fcPID(t, cfg, id)
+	killShim(t, cfg, id)
+	time.Sleep(500 * time.Millisecond)
+	alive := func() bool { return len(cgroupPIDs(cfg, id)) == 1 }
+	t.Logf("broken pipe: orphan alive right after the shim's death: %v", alive())
+	sock := filepath.Join(cfg.Jailer.jail(cfg.FirecrackerPath, id, 0, 1, 256).Root(), shim.APISocket)
+	for i := range 3 {
+		out, err := exec.Command("curl", "-s", "--max-time", "5", "--unix-socket", sock, "http://localhost/").CombinedOutput()
+		time.Sleep(time.Second)
+		t.Logf("broken pipe: API request %d: %v %q; Firecracker %d alive: %v", i+1, err, out, pid, alive())
+	}
 }
