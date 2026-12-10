@@ -806,3 +806,81 @@ func TestJailerHold(t *testing.T) {
 	}
 	fmt.Println("REMOVED")
 }
+
+// TestJailerA14ConsoleFlood: a guest that floods its serial console cannot
+// make firecracker.log (on the host) outgrow RLIMIT_FSIZE. What becomes of the
+// VM is observed and logged; it must be removable (B1).
+func TestJailerA14ConsoleFlood(t *testing.T) {
+	cfg := e2eConfig(t)
+	// The emulated UART moves ~5-20 KB/s on the devbox: 64 MiB would take
+	// close to an hour. The mechanism is the same with a 256 KiB limit.
+	cfg.Jailer.FSizeBytes = 256 << 10
+	m, _ := e2eManager(t, cfg)
+	id := uuid.NewString()
+	e2eCleanup(t, cfg, id)
+	e2eCreate(t, m, id)
+	e2eExec(t, m, id)
+	pid := fcPID(t, cfg, id)
+	lim, _ := os.ReadFile(fmt.Sprintf("/proc/%d/limits", pid))
+	for _, l := range strings.Split(string(lim), "\n") {
+		if strings.HasPrefix(l, "Max file size") {
+			t.Logf("A14 limit: %s", strings.Join(strings.Fields(l), " "))
+		}
+	}
+	logPath := filepath.Join(cfg.BaseDir, id, shim.VMLogFile)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer cancel()
+		res, err := m.Exec(ctx, &Command{SandboxID: id, Argv: []string{"/bin/sh", "-c", "systemctl stop serial-getty@ttyS0.service; yes flood > /dev/ttyS0"}, Env: map[string]string{"PATH": "/usr/bin:/bin"}})
+		t.Logf("flood exec ended: err=%v exit=%d stderr=%q", err, res.ExitCode, res.Stderr)
+	}()
+	var maxSize int64
+	start := time.Now()
+	dead := false
+	for time.Since(start) < 90*time.Second {
+		if st, err := os.Stat(logPath); err == nil && st.Size() > maxSize {
+			maxSize = st.Size()
+		}
+		for _, e := range m.Snapshot() {
+			if e.SandboxId == id && e.State == StateDead {
+				dead = true
+			}
+		}
+		if dead && time.Since(start) > 2*time.Second {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	exit, _ := os.ReadFile(filepath.Join(cfg.BaseDir, id, shim.ExitFile))
+	st := "?"
+	for _, e := range m.Snapshot() {
+		if e.SandboxId == id {
+			st = e.State.String()
+		}
+	}
+	for _, p := range cgroupPIDs(cfg, id) {
+		tasks, _ := os.ReadDir(fmt.Sprintf("/proc/%d/task", p))
+		for _, tk := range tasks {
+			comm, _ := os.ReadFile(fmt.Sprintf("/proc/%d/task/%s/comm", p, tk.Name()))
+			stat, _ := os.ReadFile(fmt.Sprintf("/proc/%d/task/%s/stat", p, tk.Name()))
+			wchan, _ := os.ReadFile(fmt.Sprintf("/proc/%d/task/%s/wchan", p, tk.Name()))
+			f := strings.Fields(string(stat[strings.LastIndex(string(stat), ")")+1:]))
+			t.Logf("A14: thread %s %s state=%s wchan=%s", tk.Name(), strings.TrimSpace(string(comm)), f[0], wchan)
+		}
+	}
+	probeCtx, probeCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	res, probeErr := m.Exec(probeCtx, &Command{SandboxID: id, Argv: []string{"echo", "ok"}, Env: map[string]string{"PATH": "/usr/bin:/bin"}})
+	probeCancel()
+	t.Logf("A14: firecracker.log peaked at %d bytes (limit %d); state=%s dead=%v shim.exit=%q cgroup=%v; exec after the flood: err=%v out=%q",
+		maxSize, cfg.Jailer.FSizeBytes, st, dead, exit, cgroupPIDs(cfg, id), probeErr, res.Stdout)
+	if maxSize > cfg.Jailer.FSizeBytes {
+		t.Errorf("A14: firecracker.log grew to %d bytes, over the limit", maxSize)
+	}
+	if st, _ := os.Stat(logPath); st != nil && st.Size() > cfg.Jailer.FSizeBytes {
+		t.Errorf("A14: firecracker.log is %d bytes at the end", st.Size())
+	}
+	if err := m.Remove(id); err != nil {
+		t.Fatal(err)
+	}
+	assertB1(t, cfg, id)
+}

@@ -74,6 +74,10 @@ func main() {
 	ctx := context.Background()
 
 	sandboxCfg := sandboxmgr.ConfigFromEnv()
+	if err := sandboxCfg.Validate(); err != nil {
+		slog.Error("worker startup refused: unsafe jailer configuration", "err", err)
+		os.Exit(1)
+	}
 
 	// One worker per host: this process owns every sandbox in the base dir
 	// and reaps whatever it does not track, so a second one would reap the

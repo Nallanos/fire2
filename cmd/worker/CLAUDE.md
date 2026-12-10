@@ -35,7 +35,8 @@ The worker holds **no database credentials**. It first calls `OrchestratorServic
 | `FIRE2_JAILER_BIN` | `/usr/local/bin/jailer` |
 | `FIRE2_JAILER_CHROOT_BASE` | `/srv/jailer` (jails: `<base>/firecracker/<id>/root`; root only, no `nodev`, same filesystem as `FIRECRACKER_IMAGE_DIR` to hard-link the kernel) |
 | `FIRE2_JAILER_CGROUP` | `fire2` (each VM's cgroup: `/sys/fs/cgroup/fire2/<id>`) |
-| `FIRE2_JAILER_UID_BASE`, `_UID_COUNT` | `100000`, `4096` (one UID per live VM) |
+| `FIRE2_JAILER_UID_BASE`, `_UID_COUNT` | `700000000`, `4096` (one UID per live VM). The worker **refuses to start** if the range overlaps `/etc/subuid`, `/etc/subgid`, or holds an id of `/etc/passwd`/`/etc/group` |
+| `FIRE2_JAILER_FSIZE_MIB` | `64` (`RLIMIT_FSIZE` of Firecracker: bounds the console log on the host) |
 | `FIRE2_JAILER_MEM_MARGIN_MIB`, `_PIDS_MARGIN` | `64`, `8` (what a VM's cgroup may use above guest memory / its own threads; see docs/ARCHITECTURE.md) |
 
 One worker process runs per host (systemd unit `fire2-worker`), **as root**: it drives device-mapper itself, with no sudo or helper script on the sandbox creation path. It owns every sandbox on the host, so a second process is refused at startup by the base dir lock. Its gRPC API is not authenticated (bound to the private address only) and a sandbox ID becomes a path it creates and removes recursively as root, so every entry point refuses an ID that is not a UUID (`InvalidArgument`).

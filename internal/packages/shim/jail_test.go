@@ -26,7 +26,7 @@ func testJail(t *testing.T) Jail {
 func TestJailPathsAndArgs(t *testing.T) {
 	j := Jail{Jailer: "/j", ExecFile: "/usr/local/bin/firecracker", ID: testID, UID: 100007,
 		ChrootBase: "/srv/jailer", CgroupRoot: "/sys/fs/cgroup", ParentCgroup: "fire2",
-		Cgroup: []string{"memory.max=1", "pids.max=9"}, NoFile: 2048}
+		Cgroup: []string{"memory.max=1", "pids.max=9"}, NoFile: 2048, FSize: 67108864}
 	if got, want := j.Root(), "/srv/jailer/firecracker/"+testID+"/root"; got != want {
 		t.Errorf("Root = %s, want %s", got, want)
 	}
@@ -36,7 +36,7 @@ func TestJailPathsAndArgs(t *testing.T) {
 	want := []string{
 		"--id", testID, "--exec-file", "/usr/local/bin/firecracker", "--uid", "100007", "--gid", "100007",
 		"--chroot-base-dir", "/srv/jailer", "--cgroup-version", "2", "--parent-cgroup", "fire2",
-		"--cgroup", "memory.max=1", "--cgroup", "pids.max=9", "--resource-limit", "no-file=2048",
+		"--cgroup", "memory.max=1", "--cgroup", "pids.max=9", "--resource-limit", "no-file=2048", "--resource-limit", "fsize=67108864",
 		"--", "--api-sock", "/firecracker.sock", "--config-file", "/vm.json",
 	}
 	if got := j.jailerArgs(); !slices.Equal(got, want) {

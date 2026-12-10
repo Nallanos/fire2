@@ -32,6 +32,7 @@ type Jail struct {
 	ParentCgroup string   `json:"parent_cgroup"` // --parent-cgroup, below CgroupRoot
 	Cgroup       []string `json:"cgroup"`        // "<file>=<value>", the VM's limits
 	NoFile       int      `json:"no_file"`       // RLIMIT_NOFILE of Firecracker
+	FSize        int64    `json:"fsize"`         // RLIMIT_FSIZE of Firecracker, bytes (0: none)
 }
 
 // Dir is the jail's top directory, which the jailer never reuses cleanly:
@@ -64,6 +65,9 @@ func (j Jail) jailerArgs() []string {
 	}
 	if j.NoFile > 0 {
 		args = append(args, "--resource-limit", "no-file="+strconv.Itoa(j.NoFile))
+	}
+	if j.FSize > 0 {
+		args = append(args, "--resource-limit", "fsize="+strconv.FormatInt(j.FSize, 10))
 	}
 	return append(args, "--", "--api-sock", "/"+APISocket, "--config-file", "/"+ConfigFile)
 }
