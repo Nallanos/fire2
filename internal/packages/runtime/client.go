@@ -32,6 +32,7 @@ type Client struct {
 	Dir       string
 	handle    *shim.Handle // nil until Spawn or Attach
 	api       *http.Client // Firecracker's API, over its unix socket
+	jail      *shim.Jail   // nil for a VM that runs without the jailer (before it, or FIRE2_JAILER=off)
 }
 
 // SpawnRequest describes the VM to boot.
@@ -47,6 +48,11 @@ type SpawnRequest struct {
 	VcpuCount  int32
 	MemSizeMib int32
 	BootArgs   string
+
+	// Jail, when set, runs the VM under the jailer: Spawn builds the jail
+	// (KernelPath and RootDrivePath are put in it) and records these
+	// settings for the shim. Nil runs Firecracker unconfined.
+	Jail *shim.Jail
 }
 
 // ExecRequest describes a command to run inside the VM.
@@ -106,11 +112,39 @@ func Attach(sandboxId string) (*Client, error) {
 		return nil, err
 	}
 	c.handle = h
+	// No jail.json: a VM that predates the jailer.
+	if c.jail, err = shim.ReadJail(c.Dir); err != nil {
+		h.Close()
+		return nil, err
+	}
 	return c, nil
 }
 
 func newClient(sandboxId, dir string) *Client {
-	return &Client{sandboxId: sandboxId, Dir: dir, api: apiClient(shim.Path(dir, shim.APISocket))}
+	c := &Client{sandboxId: sandboxId, Dir: dir}
+	c.api = apiClient(func() string { return shim.Path(c.RunDir(), shim.APISocket) })
+	return c
+}
+
+// RunDir is where Firecracker's sockets are: the jail's root, or the sandbox
+// directory for a VM without a jail.
+func (c *Client) RunDir() string {
+	if c.jail != nil {
+		return c.jail.Root()
+	}
+	return c.Dir
+}
+
+// Jail returns the VM's jail settings, nil if it runs without one.
+func (c *Client) Jail() *shim.Jail { return c.jail }
+
+// RemoveJail kills whatever still runs in the VM's cgroup, then removes the
+// cgroup and the jail. A no-op without a jail.
+func (c *Client) RemoveJail() error {
+	if c.jail == nil {
+		return nil
+	}
+	return removeJail(*c.jail)
 }
 
 // Spawn writes the VM's config and starts its shim, which boots it right
@@ -123,7 +157,11 @@ func (c *Client) Spawn(req SpawnRequest) error {
 	if req.RootDrivePath == "" {
 		return fmt.Errorf("no root drive")
 	}
-	if err := writeVMConfig(shim.Path(c.Dir, shim.ConfigFile), req); err != nil {
+	if req.Jail != nil {
+		if err := c.buildJail(req); err != nil {
+			return err
+		}
+	} else if err := writeVMConfig(shim.Path(c.Dir, shim.ConfigFile), req, shim.Path(c.RunDir(), execSocketName)); err != nil {
 		return err
 	}
 	h, err := shim.Spawn(req.ShimPath, c.Dir, req.FirecrackerPath)
@@ -132,6 +170,23 @@ func (c *Client) Spawn(req SpawnRequest) error {
 	}
 	c.handle = h
 	return nil
+}
+
+// buildJail builds the VM's jail, and records its settings for the shim. The
+// config Firecracker reads has paths seen from inside the jail.
+func (c *Client) buildJail(req SpawnRequest) error {
+	jail := *req.Jail
+	c.jail = &jail // from now on Cleanup removes it, whatever part got built
+	inside := req
+	inside.KernelPath, inside.RootDrivePath = "/vmlinux", "/rootfs"
+	raw, err := vmConfigJSON(inside, "/"+execSocketName)
+	if err != nil {
+		return err
+	}
+	if err := buildJail(jail, req.KernelPath, req.RootDrivePath, raw); err != nil {
+		return err
+	}
+	return shim.WriteJail(c.Dir, jail)
 }
 
 // VMConfig is Firecracker's --config-file format.
@@ -164,17 +219,8 @@ type vsock struct {
 	GuestCID uint32 `json:"guest_cid"`
 }
 
-func writeVMConfig(path string, req SpawnRequest) error {
-	raw, err := json.MarshalIndent(VMConfig{
-		BootSource: bootSource{KernelImagePath: req.KernelPath, BootArgs: req.BootArgs},
-		Drives: []drive{{
-			DriveID:      "rootfs",
-			PathOnHost:   req.RootDrivePath,
-			IsRootDevice: true,
-		}},
-		MachineConfig: machineConfig{VcpuCount: req.VcpuCount, MemSizeMib: req.MemSizeMib},
-		VSock:         vsock{UDSPath: shim.Path(filepath.Dir(path), execSocketName), GuestCID: guestCID},
-	}, "", "  ")
+func writeVMConfig(path string, req SpawnRequest, vsockPath string) error {
+	raw, err := vmConfigJSON(req, vsockPath)
 	if err != nil {
 		return err
 	}
@@ -184,8 +230,21 @@ func writeVMConfig(path string, req SpawnRequest) error {
 	return nil
 }
 
+func vmConfigJSON(req SpawnRequest, vsockPath string) ([]byte, error) {
+	return json.MarshalIndent(VMConfig{
+		BootSource: bootSource{KernelImagePath: req.KernelPath, BootArgs: req.BootArgs},
+		Drives: []drive{{
+			DriveID:      "rootfs",
+			PathOnHost:   req.RootDrivePath,
+			IsRootDevice: true,
+		}},
+		MachineConfig: machineConfig{VcpuCount: req.VcpuCount, MemSizeMib: req.MemSizeMib},
+		VSock:         vsock{UDSPath: vsockPath, GuestCID: guestCID},
+	}, "", "  ")
+}
+
 func (c *Client) ReadVMConfig() (VMConfig, error) {
-	configPath := shim.Path(c.Dir, shim.ConfigFile)
+	configPath := shim.Path(c.RunDir(), shim.ConfigFile)
 	raw, err := os.ReadFile(configPath)
 	if err != nil {
 		return VMConfig{}, fmt.Errorf("read vm config: %w", err)
@@ -282,7 +341,7 @@ func (c *Client) Exec(ctx context.Context, req ExecRequest) (ExecResponse, error
 		return conn, err
 	})
 	transportCreds := grpc.WithTransportCredentials(insecure.NewCredentials())
-	conn, err := grpc.NewClient("passthrough:///"+shim.Path(c.Dir, execSocketName), dialOpt, transportCreds)
+	conn, err := grpc.NewClient("passthrough:///"+shim.Path(c.RunDir(), execSocketName), dialOpt, transportCreds)
 	if err != nil {
 		return ExecResponse{}, fmt.Errorf("create grpc client: %w", err)
 	}
