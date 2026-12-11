@@ -10,6 +10,7 @@ package sandboxmgr
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -36,8 +37,8 @@ func e2eConfig(t *testing.T) Config {
 		t.Skip("needs root")
 	}
 	cfg := ConfigFromEnv()
-	if cfg.Jailer == nil {
-		t.Fatal("FIRE2_JAILER=off: this test is about the jailer")
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("the jailer is not configured: %v", err)
 	}
 	return cfg
 }
@@ -375,9 +376,6 @@ func TestJailerHelperWorker(t *testing.T) {
 		t.Skip("helper process only")
 	}
 	cfg := ConfigFromEnv()
-	if os.Getenv("FIRE2_E2E_LEGACY") != "" {
-		cfg.FirecrackerPath = os.Getenv("FIRE2_E2E_LEGACY_FIRECRACKER")
-	}
 	m, _ := e2eManager(t, cfg)
 	for _, id := range strings.Split(ids, ",") {
 		e2eCreate(t, m, id)
@@ -579,25 +577,79 @@ func TestJailerB6ReapAll(t *testing.T) {
 	}
 }
 
-// TestJailerB7 adopts and reaps a VM that predates the jailer: started with
-// FIRE2_JAILER=off, then handled by a jailer-aware worker.
+// launchLegacy starts a VM the way a worker from before the jailer did: a
+// thin volume, a vm.json, and an old-style shim running Firecracker straight
+// (no jail.json, no namespace, no cgroup). A current worker cannot do that
+// (the jailer is mandatory), so the test goes through the shim's test-only
+// path, shim.SpawnUnconfined. Returns once Firecracker answers on its API.
+func launchLegacy(t *testing.T, cfg Config, id, legacyFC string) {
+	t.Helper()
+	kernel, err := cfg.kernelPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bootArgs, err := cfg.bootArgs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool, err := cfg.pool()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := runtimeClient.NewClient(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	drive, err := pool.CreateVolume(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(map[string]any{
+		"boot-source":    map[string]any{"kernel_image_path": kernel, "boot_args": bootArgs},
+		"drives":         []map[string]any{{"drive_id": "rootfs", "path_on_host": drive, "is_root_device": true}},
+		"machine-config": map[string]any{"vcpu_count": 1, "mem_size_mib": 256},
+		"vsock":          map[string]any{"uds_path": shim.Path(c.Dir, "exec.sock"), "guest_cid": 3},
+	})
+	if err := os.WriteFile(shim.Path(c.Dir, shim.ConfigFile), raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	h, err := shim.SpawnUnconfined(cfg.ShimPath, c.Dir, legacyFC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = h.Close() // the worker "dies": the shim and the VM live on
+	ac, err := runtimeClient.Attach(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, 60*time.Second, "the legacy VM runs", func() bool {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		st, err := ac.State(ctx)
+		return err == nil && st == StateRunning
+	})
+}
+
+// TestJailerB7 adopts and reaps a VM that predates the jailer. A current
+// worker cannot start one, so it is launched through the shim's test-only
+// -unconfined path (launchLegacy), then handled by a jailer-aware worker.
 func TestJailerB7LegacySandbox(t *testing.T) {
 	legacyFC := os.Getenv("FIRE2_E2E_LEGACY_FIRECRACKER")
 	if legacyFC == "" {
-		t.Skip("FIRE2_E2E_LEGACY_FIRECRACKER (a firecracker that runs unconfined) is not set")
+		t.Skip("FIRE2_E2E_LEGACY_FIRECRACKER (a firecracker the test shim runs unconfined) is not set")
 	}
 	cfg := e2eConfig(t)
 	adopt, reap := uuid.NewString(), uuid.NewString()
 	e2eCleanup(t, cfg, adopt, reap)
-	startWorker(t, []string{"FIRE2_JAILER=off", "FIRE2_E2E_LEGACY=1"}, adopt, reap)()
+	launchLegacy(t, cfg, adopt, legacyFC)
+	launchLegacy(t, cfg, reap, legacyFC)
 	if j, _ := shim.ReadJail(filepath.Join(cfg.BaseDir, adopt)); j != nil {
 		t.Fatal("the legacy sandbox has a jail.json")
 	}
 	// A shim that never answers makes Recover reap it: kill the second one.
 	killShim(t, cfg, reap)
 
-	cfg2 := ConfigFromEnv()
-	m2, _ := e2eManager(t, cfg2)
+	m2, _ := e2eManager(t, cfg)
 	n, err := m2.Recover()
 	if err != nil || n != 1 {
 		t.Fatalf("Recover = %d, %v; want 1 (the legacy VM adopted)", n, err)
@@ -607,7 +659,7 @@ func TestJailerB7LegacySandbox(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, id := range []string{adopt, reap} {
-		assertLegacyGone(t, cfg2, id)
+		assertLegacyGone(t, cfg, id)
 	}
 	t.Logf("B7: a sandbox without jail.json was adopted, used, and removed; another was reaped after its shim died")
 }
@@ -676,17 +728,14 @@ func TestJailerB8Stop(t *testing.T) {
 	assertB1(t, cfg, id2)
 }
 
-// TestJailerLatency is C3: create → first exec, p50 over 10 runs. Run it with
-// and without FIRE2_JAILER=off (then FIRE2_E2E_LEGACY_FIRECRACKER is the
-// firecracker to run) and compare.
+// TestJailerLatency is C3: create → first exec, p50 over 10 runs, jailed. There
+// is no unjailed run to compare with any more (the jailer is mandatory): the
+// figures measured against one, before it went, are in the sandboxmgr CLAUDE.md.
 func TestJailerLatency(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("needs root")
 	}
-	cfg := ConfigFromEnv()
-	if cfg.Jailer == nil {
-		cfg.FirecrackerPath = os.Getenv("FIRE2_E2E_LEGACY_FIRECRACKER")
-	}
+	cfg := e2eConfig(t)
 	m, _ := e2eManager(t, cfg)
 	var ds []time.Duration
 	for range 10 {
@@ -701,7 +750,7 @@ func TestJailerLatency(t *testing.T) {
 		}
 	}
 	sort.Slice(ds, func(i, j int) bool { return ds[i] < ds[j] })
-	t.Logf("LATENCY jailer=%v create→exec: p50=%s min=%s max=%s all=%v", cfg.Jailer != nil, (ds[4]+ds[5])/2, ds[0], ds[9], ds)
+	t.Logf("LATENCY create→exec: p50=%s min=%s max=%s all=%v", (ds[4]+ds[5])/2, ds[0], ds[9], ds)
 }
 
 var _ = runtimeClient.IsSandboxID

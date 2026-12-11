@@ -1,12 +1,14 @@
 package shim
 
 import (
+	"io/fs"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -180,5 +182,77 @@ func TestPreJailerSandboxHasNoJail(t *testing.T) {
 	}
 	if err := h.Stop(5 * time.Second); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Without jail.json the shim refuses to start Firecracker (and says so in
+// shim.exit = -1): a sandbox directory that lost its jail settings must not
+// boot unconfined. -unconfined is the tests' escape hatch.
+func TestShimRefusesWithoutJail(t *testing.T) {
+	t.Setenv(helperEnv, "1")
+	t.Setenv(fakeModeEnv, "run")
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	h, err := Spawn(self, dir, self) // what the worker calls: no -unconfined
+	if err != nil {
+		t.Fatalf("Spawn: %v", err)
+	}
+	code, err := waitDone(t, h)
+	if err != nil || code != -1 {
+		t.Fatalf("Wait = %d, %v; want -1: the shim must refuse", code, err)
+	}
+	if code, err := readExit(dir); err != nil || code != -1 {
+		t.Fatalf("shim.exit = %d, %v; want -1", code, err)
+	}
+	if _, err := os.Stat(Path(dir, VMLogFile)); err == nil {
+		t.Error("Firecracker was started (firecracker.log exists)")
+	}
+}
+
+// Spawn, the worker's way in, never passes -unconfined; and nothing outside
+// tests calls SpawnUnconfined or names the flag.
+func TestNoProductionCallerSpawnsUnconfined(t *testing.T) {
+	root, err := filepath.Abs("../../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() && (d.Name() == ".git" || d.Name() == "node_modules") {
+			return filepath.SkipDir
+		}
+		if d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+			return nil
+		}
+		// The definitions themselves, and runtime.Client.Spawn, whose only way
+		// to reach SpawnUnconfined is SpawnRequest.unconfined, unexported: set
+		// by runtime's own tests, unreachable from the worker.
+		switch rel, _ := filepath.Rel(root, path); rel {
+		case "internal/packages/shim/client.go", "internal/packages/shim/server.go", "internal/packages/runtime/client.go":
+			return nil
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		for _, w := range []string{"SpawnUnconfined", "UnconfinedFlag", "-unconfined"} {
+			if strings.Contains(string(raw), w) {
+				t.Errorf("%s mentions %s: only tests may run a VM unconfined", path, w)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Spawn itself.
+	src, _ := os.ReadFile("client.go")
+	if !strings.Contains(string(src), "return spawnShim(shimPath, dir, firecrackerPath, false)") {
+		t.Error("Spawn must pass unconfined=false")
 	}
 }

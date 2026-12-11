@@ -72,7 +72,8 @@ firecracker_kernel_log: quiet
 # Every VM runs under Firecracker's jailer (see docs/ARCHITECTURE.md,
 # "Isolation of a VM"): its own UID, a chroot, new mount/PID/network
 # namespaces, a cgroup with limits, no capabilities. Read by the worker as
-# FIRE2_JAILER_*.
+# FIRE2_JAILER_*. The jailer is mandatory: there is no variable to turn it off,
+# and the worker refuses to start if the settings below are unusable.
 firecracker_jailer_bin: "{{ firecracker_install_dir }}/jailer"
 # The jails: <base>/firecracker/<sandbox id>/root. Root only. It must be on a
 # filesystem mounted without nodev (the jail holds device nodes: /dev/kvm, the

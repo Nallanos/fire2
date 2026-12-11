@@ -40,6 +40,21 @@ type Handle struct {
 // Spawn starts a shim for the VM described by dir/vm.json, detached from the
 // caller: own session, so it survives the worker. It returns once connected.
 func Spawn(shimPath, dir, firecrackerPath string) (*Handle, error) {
+	return spawnShim(shimPath, dir, firecrackerPath, false)
+}
+
+// UnconfinedFlag makes a shim run Firecracker without the jailer. Without it
+// a shim refuses a sandbox that has no jail.json.
+const UnconfinedFlag = "-unconfined"
+
+// SpawnUnconfined is Spawn with UnconfinedFlag. For tests only (a fake
+// Firecracker, no root, no namespaces): nothing outside _test.go files may
+// call it (TestNoProductionCallerSpawnsUnconfined).
+func SpawnUnconfined(shimPath, dir, firecrackerPath string) (*Handle, error) {
+	return spawnShim(shimPath, dir, firecrackerPath, true)
+}
+
+func spawnShim(shimPath, dir, firecrackerPath string, unconfined bool) (*Handle, error) {
 	logFile, err := os.OpenFile(Path(dir, ShimLogFile), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
 		return nil, fmt.Errorf("open shim log: %w", err)
@@ -51,9 +66,13 @@ func Spawn(shimPath, dir, firecrackerPath string) (*Handle, error) {
 		return nil, fmt.Errorf("remove stale exit file: %w", err)
 	}
 
+	args := []string{ProcessName, "-dir", dir, "-firecracker", firecrackerPath}
+	if unconfined {
+		args = append(args, UnconfinedFlag)
+	}
 	cmd := &exec.Cmd{
 		Path:   shimPath,
-		Args:   []string{ProcessName, "-dir", dir, "-firecracker", firecrackerPath},
+		Args:   args,
 		Dir:    dir,
 		Stdout: logFile,
 		Stderr: logFile,

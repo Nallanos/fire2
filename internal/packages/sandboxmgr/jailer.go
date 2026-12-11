@@ -61,10 +61,10 @@ const (
 )
 
 func jailerFromEnv() *JailerConfig {
-	switch os.Getenv("FIRE2_JAILER") {
-	case "off", "0", "false", "no":
-		slog.Warn("FIRE2_JAILER is off: VMs run WITHOUT the jailer, unconfined. Never in production")
-		return nil
+	if v := os.Getenv("FIRE2_JAILER"); v != "" {
+		// The variable used to switch the jailer off. Nothing does any more:
+		// say so rather than let a stale environment file look effective.
+		slog.Warn("FIRE2_JAILER is ignored: the jailer is mandatory, no setting runs a VM unconfined", "value", v)
 	}
 	base := envInt("FIRE2_JAILER_UID_BASE", defaultUIDBase)
 	count := envInt("FIRE2_JAILER_UID_COUNT", 4096)
@@ -106,12 +106,36 @@ func (j *JailerConfig) jail(firecrackerPath, sandboxID string, uid int, vcpus, m
 // Validate refuses a UID range that an ordinary user, or the host's own
 // accounts, could reach: it must overlap no range of /etc/subuid or
 // /etc/subgid (a user could create a user namespace mapped onto a VM's UID)
-// and no id of /etc/passwd or /etc/group. Nil without the jailer.
+// and no id of /etc/passwd or /etc/group.
+//
+// The jailer is mandatory: a missing or unusable jailer setting (binary,
+// chroot base, cgroup v2, UID range) is an error, and the worker does not
+// start. There is no configuration that runs a VM unconfined.
 func (c Config) Validate() error {
-	if c.Jailer == nil {
-		return nil
+	j := c.Jailer
+	if j == nil {
+		return errors.New("jailer not configured: every VM must run under the jailer, the worker refuses to start without it")
 	}
-	return CheckUIDRange(c.Jailer.UIDBase, c.Jailer.UIDCount, "/etc")
+	st, err := os.Stat(j.Bin)
+	if err != nil {
+		return fmt.Errorf("jailer binary FIRE2_JAILER_BIN=%q: %w", j.Bin, err)
+	}
+	if !st.Mode().IsRegular() || st.Mode().Perm()&0o111 == 0 {
+		return fmt.Errorf("jailer binary FIRE2_JAILER_BIN=%q is not an executable file", j.Bin)
+	}
+	if !filepath.IsAbs(j.ChrootBase) {
+		return fmt.Errorf("FIRE2_JAILER_CHROOT_BASE=%q must be an absolute path", j.ChrootBase)
+	}
+	if j.ParentCgroup == "" || strings.Contains(j.ParentCgroup, "..") || filepath.IsAbs(j.ParentCgroup) {
+		return fmt.Errorf("FIRE2_JAILER_CGROUP=%q must be a relative cgroup path", j.ParentCgroup)
+	}
+	if _, err := os.Stat(filepath.Join(j.CgroupRoot, "cgroup.controllers")); err != nil {
+		return fmt.Errorf("cgroup v2 is not mounted at %s (the jailer needs it): %w", j.CgroupRoot, err)
+	}
+	if j.UIDBase <= 0 || j.UIDCount <= 0 || j.UIDs == nil {
+		return fmt.Errorf("invalid UID range (FIRE2_JAILER_UID_BASE=%d, _UID_COUNT=%d)", j.UIDBase, j.UIDCount)
+	}
+	return CheckUIDRange(j.UIDBase, j.UIDCount, "/etc")
 }
 
 // CheckUIDRange checks [base, base+count) against the files of etcDir.

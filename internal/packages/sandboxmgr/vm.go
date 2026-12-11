@@ -11,7 +11,6 @@ import (
 	"time"
 
 	runtimeClient "github/nallanos/fire2/internal/packages/runtime"
-	"github/nallanos/fire2/internal/packages/shim"
 	"github/nallanos/fire2/internal/packages/thin"
 )
 
@@ -96,7 +95,7 @@ type Config struct {
 	FirecrackerPath string        // firecracker binary, run by the shim
 	Init            string        // "agent" (or empty: the agent is PID 1, the default) or "systemd" (the image's init)
 	KernelLog       string        // "quiet" (or empty: errors only) or "verbose" (whole kernel log on the serial console)
-	Jailer          *JailerConfig // nil: VMs run unconfined (FIRE2_JAILER=off, local dev and tests)
+	Jailer          *JailerConfig // mandatory: every new VM runs under the jailer (Validate refuses nil)
 }
 
 // ConfigFromEnv reads FIRECRACKER_IMAGE_DIR, FIRE2_THINPOOL_CONF,
@@ -312,15 +311,16 @@ func (f *firecrackerVM) Create(ctx context.Context) error {
 		return err
 	}
 	rec.Mark("thin_volume")
-	var jail *shim.Jail
-	if jc := f.cfg.Jailer; jc != nil {
-		uid, err := jc.UIDs.Acquire(f.in.ID)
-		if err != nil {
-			return err
-		}
-		j := jc.jail(f.cfg.FirecrackerPath, f.in.ID, uid, f.in.VcpuCount, f.in.MemSizeMib)
-		jail = &j
+	jc := f.cfg.Jailer
+	if jc == nil {
+		return errors.New("jailer not configured: refusing to start a VM unconfined")
 	}
+	uid, err := jc.UIDs.Acquire(f.in.ID)
+	if err != nil {
+		return err
+	}
+	j := jc.jail(f.cfg.FirecrackerPath, f.in.ID, uid, f.in.VcpuCount, f.in.MemSizeMib)
+	jail := &j
 	if err := f.client.Spawn(runtimeClient.SpawnRequest{
 		Jail:            jail,
 		ShimPath:        f.cfg.ShimPath,

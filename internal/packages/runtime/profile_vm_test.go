@@ -111,7 +111,7 @@ func TestProfileVM(t *testing.T) {
 			t.Fatal(err, string(out))
 		}
 		t0 := time.Now()
-		err = c.Spawn(SpawnRequest{
+		err = c.Spawn(SpawnRequest{unconfined: true,
 			ShimPath:        shimBin,
 			FirecrackerPath: fcBin,
 			KernelPath:      kernel,
