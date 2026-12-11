@@ -16,7 +16,7 @@ import (
 // worker writes it before it spawns the shim; the shim reads it to build the
 // jailer's command line; every later worker reads it to find the VM's jail,
 // cgroup and UID. A sandbox directory without it predates the jailer: its
-// shim and Firecracker run unconfined, and nothing here applies to it.
+// shim and Firecracker run unconfined (an old shim: a current one refuses to start such a sandbox), and nothing here applies to it.
 const JailFile = "jail.json"
 
 // Jail is one VM's jailer settings. The paths it derives are the ones the

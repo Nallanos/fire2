@@ -3,6 +3,7 @@ package runtime
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github/nallanos/fire2/internal/packages/shim"
@@ -160,5 +161,22 @@ func TestReapJailWithoutDirectory(t *testing.T) {
 		if _, err := os.Stat(p); err == nil {
 			t.Errorf("%s is left", p)
 		}
+	}
+}
+
+// Spawn refuses a request without jail settings: nothing outside this
+// package's tests can start a VM unconfined.
+func TestSpawnRefusesWithoutJail(t *testing.T) {
+	t.Setenv("FIRECRACKER_SANDBOX_DIR", t.TempDir())
+	c, err := NewClient("6f1c2a52-58a4-4f4e-9a5f-0d1d2f6b7c09")
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = c.Spawn(SpawnRequest{ShimPath: "/nonexistent", FirecrackerPath: "/nonexistent", KernelPath: "/k", RootDrivePath: "/d"})
+	if err == nil || !strings.Contains(err.Error(), "outside the jailer") {
+		t.Fatalf("Spawn without a jail = %v, want a refusal", err)
+	}
+	if _, err := os.Stat(shim.Path(c.Dir, shim.ConfigFile)); err == nil {
+		t.Error("a VM config was written")
 	}
 }

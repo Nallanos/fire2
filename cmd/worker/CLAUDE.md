@@ -31,7 +31,7 @@ The worker holds **no database credentials**. It first calls `OrchestratorServic
 | `FIRE2_THINPOOL_CONF` | `/etc/fire2/thinpool.conf` (dm-thin pool settings, see `internal/packages/thin`) |
 | `FIRE2_SHIM_PATH` | `/opt/fire2/fire2-shim` (one per VM, see `internal/packages/shim`) |
 | `FIRECRACKER_BIN` | `/usr/local/bin/firecracker` (copied into each VM's jail by the jailer; its file name, `firecracker`, is part of the jail's path) |
-| `FIRE2_JAILER` | on; `off` (or `0`) runs VMs unconfined, with a warning: local dev and tests only |
+| `FIRE2_JAILER` | **ignored** (it used to switch the jailer off; a warning is logged if set). The jailer is mandatory: the worker refuses to start when `FIRE2_JAILER_BIN` is not an executable file, the chroot base is not absolute, cgroup v2 is not mounted, or the UID range is unusable |
 | `FIRE2_JAILER_BIN` | `/usr/local/bin/jailer` |
 | `FIRE2_JAILER_CHROOT_BASE` | `/srv/jailer` (jails: `<base>/firecracker/<id>/root`; root only, no `nodev`, same filesystem as `FIRECRACKER_IMAGE_DIR` to hard-link the kernel) |
 | `FIRE2_JAILER_CGROUP` | `fire2` (each VM's cgroup: `/sys/fs/cgroup/fire2/<id>`) |

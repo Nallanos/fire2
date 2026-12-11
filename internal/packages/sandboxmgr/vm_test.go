@@ -10,6 +10,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	runtimeClient "github/nallanos/fire2/internal/packages/runtime"
 )
 
 func TestWaitRunningReturnsOnceRunning(t *testing.T) {
@@ -166,10 +168,51 @@ func TestJailerFromEnv(t *testing.T) {
 	if jc == nil || jc.Bin != "/usr/local/bin/jailer" || jc.ChrootBase != "/srv/jailer" || jc.ParentCgroup != "fire2" || jc.UIDBase != 700000000 {
 		t.Errorf("defaults = %+v", jc)
 	}
-	for _, off := range []string{"off", "0"} {
+	// The old off switch does nothing any more.
+	for _, off := range []string{"off", "0", "false", "no"} {
 		t.Setenv("FIRE2_JAILER", off)
-		if ConfigFromEnv().Jailer != nil {
-			t.Errorf("FIRE2_JAILER=%s must turn the jailer off", off)
+		if ConfigFromEnv().Jailer == nil {
+			t.Errorf("FIRE2_JAILER=%s must not turn the jailer off", off)
+		}
+	}
+}
+
+// The jailer is mandatory: Validate refuses a missing or unusable setting.
+func TestValidateRequiresTheJailer(t *testing.T) {
+	if err := (Config{}).Validate(); err == nil || !strings.Contains(err.Error(), "jailer not configured") {
+		t.Fatalf("Validate with no jailer = %v, want a refusal", err)
+	}
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "jailer")
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cg := t.TempDir()
+	if err := os.WriteFile(filepath.Join(cg, "cgroup.controllers"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	good := func() *JailerConfig {
+		return &JailerConfig{Bin: bin, ChrootBase: "/srv/jailer", CgroupRoot: cg, ParentCgroup: "fire2",
+			UIDBase: 1 << 30, UIDCount: 4, UIDs: runtimeClient.NewUIDPool(1<<30, 4)}
+	}
+	if err := (Config{Jailer: good()}).Validate(); err != nil {
+		t.Fatalf("a complete config: %v", err)
+	}
+	for name, mut := range map[string]func(*JailerConfig){
+		"missing binary": func(j *JailerConfig) { j.Bin = filepath.Join(dir, "nope") },
+		"not executable": func(j *JailerConfig) {
+			_ = os.WriteFile(filepath.Join(dir, "plain"), nil, 0o644)
+			j.Bin = filepath.Join(dir, "plain")
+		},
+		"relative chroot": func(j *JailerConfig) { j.ChrootBase = "jail" },
+		"bad cgroup":      func(j *JailerConfig) { j.ParentCgroup = "../x" },
+		"no cgroup v2":    func(j *JailerConfig) { j.CgroupRoot = dir },
+		"empty UID range": func(j *JailerConfig) { j.UIDCount = 0 },
+	} {
+		j := good()
+		mut(j)
+		if err := (Config{Jailer: j}).Validate(); err == nil {
+			t.Errorf("%s: Validate accepted it", name)
 		}
 	}
 }
@@ -204,8 +247,5 @@ func TestCheckUIDRange(t *testing.T) {
 	write("group", "vm:x:700000010:\n")
 	if err := CheckUIDRange(700000000, 4096, dir); err == nil {
 		t.Error("an id of /etc/group inside the range accepted")
-	}
-	if err := (Config{}).Validate(); err != nil {
-		t.Errorf("no jailer: %v", err)
 	}
 }

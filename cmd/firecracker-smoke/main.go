@@ -47,8 +47,8 @@ func run() (err error) {
 		return errors.New("run as root, like the worker")
 	}
 	cfg := sandboxmgr.ConfigFromEnv()
-	if cfg.Jailer == nil {
-		log.Print("warning: FIRE2_JAILER is off, the VM runs unconfined")
+	if err := cfg.Validate(); err != nil {
+		return err
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())

@@ -28,6 +28,9 @@ func Main(args []string) int {
 	fs := flag.NewFlagSet(ProcessName, flag.ContinueOnError)
 	dir := fs.String("dir", "", "sandbox directory")
 	firecracker := fs.String("firecracker", "", "firecracker binary")
+	// Reserved for tests (a fake Firecracker, no root, no namespaces): the
+	// worker never passes it, see SpawnUnconfined.
+	unconfined := fs.Bool(UnconfinedFlag[1:], false, "run Firecracker without the jailer (tests only)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -38,7 +41,7 @@ func Main(args []string) int {
 	// One shim serves one sandbox, and its directory is named after the
 	// sandbox ID.
 	log := slog.With("sandbox_id", filepath.Base(*dir))
-	if err := serve(log, *dir, *firecracker); err != nil {
+	if err := serve(log, *dir, *firecracker, *unconfined); err != nil {
 		log.Error("shim failed", "err", err)
 		return 1
 	}
@@ -47,7 +50,7 @@ func Main(args []string) int {
 
 // serve starts Firecracker and reports its exit to every client, then
 // returns.
-func serve(log *slog.Logger, dir, firecracker string) error {
+func serve(log *slog.Logger, dir, firecracker string, unconfined bool) error {
 	sockPath := Path(dir, SocketFile)
 	// Listen before starting the VM, so the worker can always connect.
 	_ = os.Remove(sockPath)
@@ -75,6 +78,14 @@ func serve(log *slog.Logger, dir, firecracker string) error {
 	jail, err := ReadJail(dir)
 	if err != nil {
 		log.Error("unreadable jail settings, refusing to run the VM unconfined", "err", err)
+		_ = writeExit(dir, -1)
+		s.finish(exitedLine(-1))
+		ln.Close()
+		return err
+	}
+	if jail == nil && !unconfined {
+		err := fmt.Errorf("no %s in %s: refusing to run Firecracker outside the jailer", JailFile, dir)
+		log.Error("refusing to start", "err", err)
 		_ = writeExit(dir, -1)
 		s.finish(exitedLine(-1))
 		ln.Close()

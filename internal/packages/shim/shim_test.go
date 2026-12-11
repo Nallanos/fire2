@@ -97,7 +97,7 @@ func spawnIn(t *testing.T, dir, mode string) (*Handle, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h, err := Spawn(self, dir, self)
+	h, err := SpawnUnconfined(self, dir, self)
 	if err != nil {
 		t.Fatalf("Spawn: %v", err)
 	}

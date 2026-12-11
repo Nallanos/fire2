@@ -98,7 +98,7 @@ func TestVMSurvivesTheWorker(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = first.Spawn(SpawnRequest{
+	err = first.Spawn(SpawnRequest{unconfined: true,
 		ShimPath: self, FirecrackerPath: self,
 		KernelPath: "/images/vmlinux", RootDrivePath: "/dev/mapper/fire2-sb-" + id,
 		VcpuCount: 1, MemSizeMib: 256, BootArgs: "console=ttyS0",
@@ -147,7 +147,7 @@ func TestSpawnFailsOnABadConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	// VcpuCount 0: the fake Firecracker refuses the config and exits.
-	if err := c.Spawn(SpawnRequest{ShimPath: self, FirecrackerPath: self, KernelPath: "/k", RootDrivePath: "/d"}); err != nil {
+	if err := c.Spawn(SpawnRequest{unconfined: true, ShimPath: self, FirecrackerPath: self, KernelPath: "/k", RootDrivePath: "/d"}); err != nil {
 		t.Fatalf("Spawn: %v", err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

@@ -32,7 +32,7 @@ type Client struct {
 	Dir       string
 	handle    *shim.Handle // nil until Spawn or Attach
 	api       *http.Client // Firecracker's API, over its unix socket
-	jail      *shim.Jail   // nil for a VM that runs without the jailer (before it, or FIRE2_JAILER=off)
+	jail      *shim.Jail   // nil only for a sandbox started before the jailer existed (see "Legacy sandboxes" in CLAUDE.md)
 }
 
 // SpawnRequest describes the VM to boot.
@@ -49,10 +49,15 @@ type SpawnRequest struct {
 	MemSizeMib int32
 	BootArgs   string
 
-	// Jail, when set, runs the VM under the jailer: Spawn builds the jail
-	// (KernelPath and RootDrivePath are put in it) and records these
-	// settings for the shim. Nil runs Firecracker unconfined.
+	// Jail runs the VM under the jailer: Spawn builds the jail (KernelPath
+	// and RootDrivePath are put in it) and records these settings for the
+	// shim. Required: Spawn refuses a request without one.
 	Jail *shim.Jail
+
+	// unconfined runs a fake Firecracker with no jail, for this package's
+	// tests (no root, no namespaces). Unexported on purpose: no other
+	// package, the worker included, can set it.
+	unconfined bool
 }
 
 // ExecRequest describes a command to run inside the VM.
@@ -112,7 +117,7 @@ func Attach(sandboxId string) (*Client, error) {
 		return nil, err
 	}
 	c.handle = h
-	// No jail.json: a VM that predates the jailer.
+	// No jail.json: a VM that predates the jailer (legacy, provisional).
 	if c.jail, err = shim.ReadJail(c.Dir); err != nil {
 		h.Close()
 		return nil, err
@@ -157,14 +162,21 @@ func (c *Client) Spawn(req SpawnRequest) error {
 	if req.RootDrivePath == "" {
 		return fmt.Errorf("no root drive")
 	}
-	if req.Jail != nil {
+	spawn := shim.Spawn
+	switch {
+	case req.Jail != nil:
 		if err := c.buildJail(req); err != nil {
 			return err
 		}
-	} else if err := writeVMConfig(shim.Path(c.Dir, shim.ConfigFile), req, shim.Path(c.RunDir(), execSocketName)); err != nil {
-		return err
+	case req.unconfined:
+		spawn = shim.SpawnUnconfined
+		if err := writeVMConfig(shim.Path(c.Dir, shim.ConfigFile), req, shim.Path(c.RunDir(), execSocketName)); err != nil {
+			return err
+		}
+	default:
+		return fmt.Errorf("sandbox %s: no jail settings, refusing to start a VM outside the jailer", c.sandboxId)
 	}
-	h, err := shim.Spawn(req.ShimPath, c.Dir, req.FirecrackerPath)
+	h, err := spawn(req.ShimPath, c.Dir, req.FirecrackerPath)
 	if err != nil {
 		return err
 	}
