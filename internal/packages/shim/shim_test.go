@@ -26,6 +26,7 @@ const helperEnv = "FIRE2_SHIM_TEST_HELPER"
 //	run          serve the API until SIGTERM, then exit 0 (default)
 //	ignore-term  serve the API and ignore SIGTERM
 //	exit:<code>  exit with code right away
+//	flood        write 20 MiB to stdout first, then serve the API (a guest flooding its console)
 const fakeModeEnv = "FIRE2_FAKE_FC_MODE"
 
 func TestMain(m *testing.M) {
@@ -57,6 +58,13 @@ func fakeFirecracker(args []string) int {
 	if code, ok := strings.CutPrefix(mode, "exit:"); ok {
 		n, _ := strconv.Atoi(code)
 		return n
+	}
+
+	if mode == "flood" {
+		line := []byte(strings.Repeat("flood", 200) + "\n")
+		for i := 0; i < 20<<20/len(line); i++ {
+			os.Stdout.Write(line)
+		}
 	}
 
 	terms := make(chan os.Signal, 1)

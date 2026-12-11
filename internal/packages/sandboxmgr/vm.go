@@ -4,11 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"strconv"
 	"time"
 
 	runtimeClient "github/nallanos/fire2/internal/packages/runtime"
+	"github/nallanos/fire2/internal/packages/shim"
 	"github/nallanos/fire2/internal/packages/thin"
 )
 
@@ -86,13 +89,14 @@ const (
 
 // Config locates what the worker needs on disk to boot Firecracker VMs.
 type Config struct {
-	ImageDir        string // holds vmlinux
-	ThinPoolConf    string // thinpool.conf of the pool holding sandbox root drives
-	BaseDir         string // per-sandbox directories; locked by one worker
-	ShimPath        string // fire2-shim binary, one per VM
-	FirecrackerPath string // firecracker binary, run by the shim
-	Init            string // "agent" (or empty: the agent is PID 1, the default) or "systemd" (the image's init)
-	KernelLog       string // "quiet" (or empty: errors only) or "verbose" (whole kernel log on the serial console)
+	ImageDir        string        // holds vmlinux
+	ThinPoolConf    string        // thinpool.conf of the pool holding sandbox root drives
+	BaseDir         string        // per-sandbox directories; locked by one worker
+	ShimPath        string        // fire2-shim binary, one per VM
+	FirecrackerPath string        // firecracker binary, run by the shim
+	Init            string        // "agent" (or empty: the agent is PID 1, the default) or "systemd" (the image's init)
+	KernelLog       string        // "quiet" (or empty: errors only) or "verbose" (whole kernel log on the serial console)
+	Jailer          *JailerConfig // nil: VMs run unconfined (FIRE2_JAILER=off, local dev and tests)
 }
 
 // ConfigFromEnv reads FIRECRACKER_IMAGE_DIR, FIRE2_THINPOOL_CONF,
@@ -108,7 +112,15 @@ func ConfigFromEnv() Config {
 		FirecrackerPath: envOr("FIRECRACKER_BIN", "/usr/local/bin/firecracker"),
 		Init:            envOr("FIRECRACKER_INIT", initAgent),
 		KernelLog:       envOr("FIRECRACKER_KERNEL_LOG", kernelLogQuiet),
+		Jailer:          jailerFromEnv(),
 	}
+}
+
+func envInt(key string, fallback int) int {
+	if n, err := strconv.Atoi(os.Getenv(key)); err == nil && n > 0 {
+		return n
+	}
+	return fallback
 }
 
 func envOr(key, fallback string) string {
@@ -192,18 +204,86 @@ func (c Config) attach(sandboxID string) (vm, error) {
 	if err != nil {
 		return nil, err
 	}
+	if j := client.Jail(); j != nil && c.Jailer != nil {
+		if err := c.Jailer.UIDs.Adopt(sandboxID, j.UID); err != nil {
+			slog.Error("recovered sandbox shares its UID", "sandbox_id", sandboxID, "err", err)
+		}
+	}
 	return &firecrackerVM{client: client, cfg: c, in: CreateInput{ID: sandboxID}}, nil
+}
+
+// jailLayout is where jails and cgroups are, nil without the jailer.
+func (c Config) jailLayout() *runtimeClient.JailLayout {
+	if c.Jailer == nil {
+		return nil
+	}
+	return c.Jailer.layout(c.FirecrackerPath)
 }
 
 // reap tears down whatever sandboxID left on disk, for IDs no Service owns.
 func (c Config) reap(sandboxID string) error {
-	return runtimeClient.ReapSandbox(c.BaseDir, sandboxID, c.RemoveVolume)
+	if err := runtimeClient.ReapSandbox(c.BaseDir, sandboxID, c.jailLayout(), c.RemoveVolume); err != nil {
+		return err
+	}
+	c.releaseUID(sandboxID)
+	return nil
 }
 
-// listDisk returns every sandbox ID with a directory in this worker's base
-// dir. The directory is the ownership marker (see runtime.ReapSandbox).
+func (c Config) releaseUID(sandboxID string) {
+	if c.Jailer != nil {
+		c.Jailer.UIDs.Release(sandboxID)
+	}
+}
+
+// scanUIDs marks the UIDs of the VMs already on this host as taken, before any
+// new VM gets one. Call it once, before the first Create.
+func (c Config) scanUIDs() {
+	if c.Jailer == nil {
+		return
+	}
+	for _, err := range c.Jailer.UIDs.Scan(c.BaseDir, *c.jailLayout()) {
+		slog.Error("two VMs on this host share a UID", "err", err)
+	}
+}
+
+// listDisk returns every sandbox ID that left something on this host: a
+// directory in the base dir (the ownership marker, see runtime.ReapSandbox),
+// or a jail or a cgroup, which the reconciliation reaps even when the
+// directory is gone.
 func (c Config) listDisk() ([]string, error) {
-	return runtimeClient.ListSandboxDirs(c.BaseDir)
+	ids, err := runtimeClient.ListSandboxDirs(c.BaseDir)
+	if err != nil {
+		return nil, err
+	}
+	if l := c.jailLayout(); l != nil {
+		have := make(map[string]bool, len(ids))
+		for _, id := range ids {
+			have[id] = true
+		}
+		for _, id := range l.ListIDs() {
+			if !have[id] {
+				ids = append(ids, id)
+			}
+		}
+	}
+	return ids, nil
+}
+
+// ReapAll tears down every sandbox of this host, live VMs included (`worker
+// -reap-all`), jails and cgroups with no directory left too. The caller holds
+// the base dir lock.
+func (c Config) ReapAll() error {
+	ids, err := c.listDisk()
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, id := range ids {
+		if err := c.reap(id); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 type firecrackerVM struct {
@@ -232,7 +312,17 @@ func (f *firecrackerVM) Create(ctx context.Context) error {
 		return err
 	}
 	rec.Mark("thin_volume")
+	var jail *shim.Jail
+	if jc := f.cfg.Jailer; jc != nil {
+		uid, err := jc.UIDs.Acquire(f.in.ID)
+		if err != nil {
+			return err
+		}
+		j := jc.jail(f.cfg.FirecrackerPath, f.in.ID, uid, f.in.VcpuCount, f.in.MemSizeMib)
+		jail = &j
+	}
 	if err := f.client.Spawn(runtimeClient.SpawnRequest{
+		Jail:            jail,
 		ShimPath:        f.cfg.ShimPath,
 		FirecrackerPath: f.cfg.FirecrackerPath,
 		KernelPath:      f.kernelPath,
@@ -269,16 +359,22 @@ func (f *firecrackerVM) Stop() error                              { return f.cli
 func (f *firecrackerVM) Wait(ctx context.Context) error           { return f.client.Wait(ctx) }
 func (f *firecrackerVM) State(ctx context.Context) (State, error) { return f.client.State(ctx) }
 
-// Cleanup removes the volume, then the directory. The directory is kept if
+// Cleanup removes the jail and cgroup, the volume, then the directory. The directory is kept if
 // the volume could not be removed, so the reconciliation finds it again once
 // the sandbox is untracked.
 func (f *firecrackerVM) Cleanup() error {
+	// First the jail and cgroup: the VM must be really gone (Stop already
+	// made sure, this kills what a failed Stop left) before its UID is reused.
+	if err := f.client.RemoveJail(); err != nil {
+		return err
+	}
 	if err := f.cfg.RemoveVolume(f.in.ID); err != nil {
 		return err
 	}
 	if err := os.RemoveAll(f.client.Dir); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("remove sandbox dir: %w", err)
 	}
+	f.cfg.releaseUID(f.in.ID)
 	return nil
 }
 func (f *firecrackerVM) ReadVMConfig() (runtimeClient.VMConfig, error) {

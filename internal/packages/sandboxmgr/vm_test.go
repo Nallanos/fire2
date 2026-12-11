@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -140,5 +141,71 @@ func TestNewFirecrackerVMRejectsUnknownKernelLog(t *testing.T) {
 	_, err := cfg.newFirecrackerVM(CreateInput{})
 	if err == nil || !strings.Contains(err.Error(), "FIRECRACKER_KERNEL_LOG") {
 		t.Fatalf("an unknown FIRECRACKER_KERNEL_LOG must fail the create, got %v", err)
+	}
+}
+
+func TestJailerLimits(t *testing.T) {
+	jc := &JailerConfig{Bin: "/usr/local/bin/jailer", ChrootBase: "/srv/jailer", CgroupRoot: "/sys/fs/cgroup", ParentCgroup: "fire2",
+		MemMarginMiB: 64, PidsMargin: 8, NoFile: 2048, FSizeBytes: 64 << 20}
+	j := jc.jail("/usr/local/bin/firecracker", "11111111-1111-4111-8111-111111111111", 100003, 2, 512)
+	want := []string{"memory.max=603979776", "memory.swap.max=0", "cpu.max=200000 100000", "pids.max=12"}
+	if !reflect.DeepEqual(j.Cgroup, want) {
+		t.Errorf("limits = %v, want %v", j.Cgroup, want)
+	}
+	if j.FSize != 64<<20 {
+		t.Errorf("fsize = %d", j.FSize)
+	}
+	if j.UID != 100003 || j.NoFile != 2048 || j.Jailer != jc.Bin {
+		t.Errorf("jail = %+v", j)
+	}
+}
+
+func TestJailerFromEnv(t *testing.T) {
+	t.Setenv("FIRE2_JAILER", "")
+	jc := ConfigFromEnv().Jailer
+	if jc == nil || jc.Bin != "/usr/local/bin/jailer" || jc.ChrootBase != "/srv/jailer" || jc.ParentCgroup != "fire2" || jc.UIDBase != 700000000 {
+		t.Errorf("defaults = %+v", jc)
+	}
+	for _, off := range []string{"off", "0"} {
+		t.Setenv("FIRE2_JAILER", off)
+		if ConfigFromEnv().Jailer != nil {
+			t.Errorf("FIRE2_JAILER=%s must turn the jailer off", off)
+		}
+	}
+}
+
+func TestCheckUIDRange(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, content string) {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("subuid", "allan:100000:65536\n# c\n")
+	write("subgid", "allan:100000:65536\n")
+	write("passwd", "root:x:0:0::/root:/bin/sh\nnobody:x:65534:65534::/:/bin/false\n")
+	write("group", "root:x:0:\n")
+	if err := CheckUIDRange(700000000, 4096, dir); err != nil {
+		t.Errorf("default range refused: %v", err)
+	}
+	for _, c := range []struct{ base, count int }{{100000, 4096}, {90000, 20000}, {165535, 10}, {65000, 1000}} {
+		if err := CheckUIDRange(c.base, c.count, dir); err == nil {
+			t.Errorf("range %v overlaps subuid/passwd, accepted", c)
+		}
+	}
+	if err := CheckUIDRange(165536, 10, dir); err != nil {
+		t.Errorf("range just after subuid refused: %v", err)
+	}
+	write("subgid", "bob:699999000:2000\n")
+	if err := CheckUIDRange(700000000, 4096, dir); err == nil {
+		t.Error("overlap with subgid accepted")
+	}
+	write("subgid", "")
+	write("group", "vm:x:700000010:\n")
+	if err := CheckUIDRange(700000000, 4096, dir); err == nil {
+		t.Error("an id of /etc/group inside the range accepted")
+	}
+	if err := (Config{}).Validate(); err != nil {
+		t.Errorf("no jailer: %v", err)
 	}
 }

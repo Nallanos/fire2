@@ -68,6 +68,33 @@ firecracker_init: agent
 #            to debug a boot
 firecracker_kernel_log: quiet
 
+# --- Jailer ---
+# Every VM runs under Firecracker's jailer (see docs/ARCHITECTURE.md,
+# "Isolation of a VM"): its own UID, a chroot, new mount/PID/network
+# namespaces, a cgroup with limits, no capabilities. Read by the worker as
+# FIRE2_JAILER_*.
+firecracker_jailer_bin: "{{ firecracker_install_dir }}/jailer"
+# The jails: <base>/firecracker/<sandbox id>/root. Root only. It must be on a
+# filesystem mounted without nodev (the jail holds device nodes: /dev/kvm, the
+# VM's root drive), and on the same one as firecracker_images_dir so the
+# kernel is hard-linked into each jail instead of copied (a copy is the
+# fallback, ~40 MiB and a few ms per VM).
+firecracker_jailer_chroot_base: /srv/jailer
+# Each VM's cgroup is /sys/fs/cgroup/<this>/<sandbox id> (cgroup v2).
+firecracker_jailer_cgroup: fire2
+# One UID (= GID) per live VM, in [base, base+count). count is at least the
+# worker's capacity. The range must overlap no /etc/subuid or /etc/subgid range
+# (an ordinary user could map a user namespace onto a VM's UID and open its
+# jail and disk) and no id of /etc/passwd or /etc/group: the worker refuses to
+# start otherwise. The default sits above login.defs' SUB_UID_MAX (600100000).
+firecracker_jailer_uid_base: 700000000
+firecracker_jailer_uid_count: 4096
+# Largest regular file Firecracker may write (RLIMIT_FSIZE). The guest's
+# serial console goes to firecracker.log on the host: without a limit a guest
+# flooding it would fill the disk. Snapshots will need it raised, see
+# docs/ARCHITECTURE.md.
+firecracker_jailer_fsize_mib: 64
+
 # Per-VM working directories (socket + writable rootfs copy) live here, owned
 # by fire2. Read by the worker as FIRECRACKER_SANDBOX_DIR; the Go default
 # (/tmp) is only meant for local dev.

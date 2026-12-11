@@ -11,11 +11,11 @@ import (
 )
 
 // apiClient talks HTTP to Firecracker's API socket.
-func apiClient(socketPath string) *http.Client {
+func apiClient(socketPath func() string) *http.Client {
 	return &http.Client{Transport: &http.Transport{
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			var d net.Dialer
-			return d.DialContext(ctx, "unix", socketPath)
+			return d.DialContext(ctx, "unix", socketPath())
 		},
 		// One request every few seconds per VM: no point keeping
 		// connections to sockets that may vanish with the VM.

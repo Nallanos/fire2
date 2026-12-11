@@ -49,6 +49,7 @@ type entry struct {
 // and live until ctx is done. Call Recover once, then Run to start the audit
 // loop.
 func New(ctx context.Context, cfg Config) *Manager {
+	cfg.scanUIDs()
 	return newManager(ctx, cfg.newFirecrackerVM, cfg.attach, cfg.reap, cfg.listDisk)
 }
 

@@ -59,8 +59,9 @@ func ListSandboxDirs(baseDir string) ([]string, error) {
 }
 
 // ReapSandbox tears down whatever a sandbox left on this host: it kills the
-// sandbox's shim and the Firecracker process still holding its socket,
-// removes its thin volume, then its directory. Every step tolerates the resource being already
+// sandbox's shim and its VM (through its cgroup under the jailer, or the
+// Firecracker process still holding its socket for a VM that predates it),
+// removes its jail and cgroup, its thin volume, then its directory. Every step tolerates the resource being already
 // gone, so it is safe on a partially created or partially removed sandbox.
 //
 // The directory is the ownership marker: it is created before the volume and
@@ -69,21 +70,42 @@ func ListSandboxDirs(baseDir string) ([]string, error) {
 // find. Nothing reaps a volume by listing the host-wide device-mapper
 // namespace: the directory alone says which sandboxes exist.
 //
+// jails says where the jailer puts jails and cgroups, so that a jail whose
+// sandbox directory (and jail.json) is gone is found too; nil when the jailer
+// is off. A sandbox directory's own jail.json wins over it.
+//
 // removeVolume removes the sandbox's thin volume (thin.Pool.RemoveVolume) and
 // must tolerate it being already gone.
 //
 // The caller must own the ID (see sandboxmgr's ownership rule): reaping a
 // sandbox that is being created destroys it.
-func ReapSandbox(baseDir, sandboxID string, removeVolume func(sandboxID string) error) error {
+func ReapSandbox(baseDir, sandboxID string, jails *JailLayout, removeVolume func(sandboxID string) error) error {
 	if !IsSandboxID(sandboxID) {
 		return fmt.Errorf("refusing to reap %q: not a sandbox id", sandboxID)
 	}
 	dir := filepath.Join(baseDir, sandboxID)
 	socketPath := shim.Path(dir, shim.APISocket)
 
-	// A shim nobody can attach to: killing it kills its VM (Pdeathsig).
+	// A shim nobody can attach to, and its VM: KillStale kills a jailed VM
+	// through its cgroup (Pdeathsig does not survive the jailer), a VM that
+	// predates the jailer dies with its shim (Pdeathsig).
 	if err := shim.KillStale(dir); err != nil {
 		return err
+	}
+	jail, err := shim.ReadJail(dir)
+	if err != nil {
+		// A jail.json nobody can read must not stop the reaping: the layout
+		// finds the jail by its conventional place.
+		jail = nil
+	}
+	if jail == nil && jails != nil {
+		j := jails.Jail(sandboxID)
+		jail = &j
+	}
+	if jail != nil {
+		if err := removeJail(*jail); err != nil {
+			return err
+		}
 	}
 	// A Firecracker still holding the socket: its shim just died and the
 	// kernel has not delivered Pdeathsig yet, or it predates shims.
@@ -101,27 +123,6 @@ func ReapSandbox(baseDir, sandboxID string, removeVolume func(sandboxID string) 
 		return fmt.Errorf("remove orphaned sandbox dir %s: %w", dir, err)
 	}
 	return nil
-}
-
-// ReapOrphans reaps every sandbox in baseDir, live shims and VMs included. It
-// backs `worker -reap-all`: stop everything for maintenance. A worker starting
-// up does not call it: it re-attaches to live shims instead (see
-// sandboxmgr.Manager.Recover) and reaps only what it cannot attach to.
-//
-// The caller must hold the base dir lock (sandboxmgr.LockBaseDir), so no
-// worker owns any of it.
-func ReapOrphans(baseDir string, removeVolume func(sandboxID string) error) error {
-	ids, err := ListSandboxDirs(baseDir)
-	if err != nil {
-		return err
-	}
-	var errs []error
-	for _, id := range ids {
-		if err := ReapSandbox(baseDir, id, removeVolume); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	return errors.Join(errs...)
 }
 
 // findProcessHoldingSocket scans /proc for a firecracker process whose

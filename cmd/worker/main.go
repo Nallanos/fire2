@@ -10,7 +10,6 @@ import (
 
 	"github/nallanos/fire2/internal/logging"
 	"github/nallanos/fire2/internal/packages/orchestrator"
-	runtimeClient "github/nallanos/fire2/internal/packages/runtime"
 	"github/nallanos/fire2/internal/packages/sandboxmgr"
 	tailscalepkg "github/nallanos/fire2/internal/packages/tailscale"
 	workerpkg "github/nallanos/fire2/internal/packages/worker"
@@ -75,6 +74,10 @@ func main() {
 	ctx := context.Background()
 
 	sandboxCfg := sandboxmgr.ConfigFromEnv()
+	if err := sandboxCfg.Validate(); err != nil {
+		slog.Error("worker startup refused: unsafe jailer configuration", "err", err)
+		os.Exit(1)
+	}
 
 	// One worker per host: this process owns every sandbox in the base dir
 	// and reaps whatever it does not track, so a second one would reap the
@@ -88,7 +91,7 @@ func main() {
 	defer baseDirLock.Close()
 
 	if *reapAll {
-		if err := runtimeClient.ReapOrphans(sandboxCfg.BaseDir, sandboxCfg.RemoveVolume); err != nil {
+		if err := sandboxCfg.ReapAll(); err != nil {
 			slog.Error("reap all sandboxes failed", "err", err)
 			os.Exit(1)
 		}
