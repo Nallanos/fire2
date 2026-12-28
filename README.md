@@ -1,205 +1,241 @@
-# Fire
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg">
+    <img src="docs/assets/banner-light.svg" alt="Fire: sandboxes for AI agents, on your own servers." width="100%">
+  </picture>
+</p>
 
-A sandbox orchestration service written in Go. The API accepts sandbox creation
-requests, schedules them onto a fleet of workers through a Postgres-backed job queue,
-and tracks each sandbox until it is running, stopped or failed. Workers boot each
-sandbox as a **Firecracker microVM**.
+<p align="center">
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#how-it-works">How it works</a> ·
+  <a href="docs/api.md">API</a> ·
+  <a href="docs/deployment.md">Deployment</a> ·
+  <a href="docs/configuration.md">Configuration</a> ·
+  <a href="#project-status">Status</a>
+</p>
 
-## Architecture
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-c2410c" alt="License: Apache 2.0"></a>
+  <img src="https://img.shields.io/badge/go-1.26%2B-c2410c" alt="Go 1.26 or later">
+  <img src="https://img.shields.io/badge/firecracker-1.16-c2410c" alt="Firecracker 1.16">
+  <img src="https://img.shields.io/badge/status-pre--v1-59636e" alt="Status: pre-v1">
+</p>
 
-```
-  HTTP client ──► API (cmd/api)                       Worker (cmd/worker) × N
-                  · Chi router, auth, ownership        · Firecracker microVMs
-                  · River jobs on PostgreSQL ──gRPC──► · capacity limit (CPU / memory budget)
-                  · gRPC receiver :7001 ◄──────────── · heartbeat, orphan reaper
-                          │
-                     PostgreSQL
-            (sandboxes, workers, events, users, River tables)
-```
+AI agents write code, then they need somewhere to run it. Your laptop and your production servers are bad places for that.
 
-Workers and the API talk over gRPC on a private Tailscale network; nothing gRPC is
-exposed on a public interface.
+**Fire gives each agent its own disposable Linux machine.** You install Fire on servers you control. An agent asks for a sandbox, runs commands in it and throws it away. Every sandbox is a [Firecracker](https://firecracker-microvm.github.io/) microVM: it has its own kernel, not a shared one like a container.
 
-### Creating a sandbox
+> [!IMPORTANT]
+> Fire is pre-v1. Creating sandboxes and running commands in them works. Sandboxes have **no network access** yet, so `pip install` or `git clone` inside one will fail. See [Project status](#project-status).
 
-1. `POST /api/sandboxes` inserts the sandbox row (`pending`) **and** enqueues its River
-   job **in the same transaction**: a sandbox can never exist without the job that
-   drives it, or the reverse.
-2. The job moves the sandbox through a state machine:
-   `pending → scheduling → assigned → starting → running`. Every transition is a
-   conditional update on the expected previous status, so a retried or duplicated job
-   cannot move a sandbox backwards.
-3. The scheduler skips workers with a stale heartbeat, asks the others for their live
-   load over gRPC, and picks one by weighted random draw favouring the least used. The
-   chosen worker boots the microVM (kernel + root filesystem, per-sandbox vCPU and
-   memory size) and refuses the call if it is already at capacity.
-4. Failures are retried with exponential backoff (5 attempts, about 60 s worst case).
-   When attempts are exhausted, a cleanup job tears the VM down and marks the sandbox
-   `failed`. `DELETE` reuses the same cleanup path and ends in `stopped`.
+## What it looks like
 
-The HTTP call subscribes to River completion events before inserting, so it returns
-`201` once the sandbox is running, or an error, without polling.
+An agent connected through [MCP](https://modelcontextprotocol.io) gets five tools:
 
-### Keeping the fleet honest
+| Tool | What it does |
+|---|---|
+| `create_sandbox` | Boots a microVM and waits until it is running |
+| `exec_command` | Runs a command, returns its exit code, stdout and stderr |
+| `list_sandboxes` | Lists the account's running sandboxes |
+| `get_sandbox` | Shows one sandbox, whatever its status |
+| `delete_sandbox` | Stops the VM and removes everything it left on the host |
 
-- Workers send heartbeats to the API over gRPC. A periodic **reaper** job demotes workers
-  whose heartbeat went stale, so they stop receiving sandboxes; a worker that comes back
-  re-registers on its next heartbeat. A worker the database no longer knows (row lost,
-  backup restored) is told so and registers again by itself.
-- A sandbox is failed and cleaned up when its worker keeps heartbeating without listing
-  it (`SANDBOX_LIVENESS_TIMEOUT`, 15 s), or when its worker stays inactive for
-  `SANDBOX_WORKER_LOST_TIMEOUT` (2 min). Liveness is measured on the worker's heartbeats,
-  not on the API's own uptime: an API restart or a database outage shorter than that
-  costs no sandbox.
-- On startup, a worker **reaps orphaned VMs** left behind by a crash (leftover sandbox
-  directories and Firecracker processes).
-- Workers never touch the database: everything goes through the API.
+Your own code can do the same over HTTP:
 
-## Sandbox status
+```bash
+# FIRE is your orchestrator's URL, TOKEN comes from /api/auth/login
+ID=$(curl -s "$FIRE/api/sandboxes" -H "Authorization: Bearer $TOKEN" \
+  -d '{"runtime": "python", "ttl": 600}' | jq -r .id)
 
-| Status | Meaning |
-|--------|---------|
-| `pending` | Row and job created |
-| `scheduling` | Selecting a worker |
-| `assigned` | Worker chosen, gRPC call in flight |
-| `starting` | microVM created, booting |
-| `running` | microVM is up |
-| `cleanup_pending` | Cleanup job running (retries exhausted, or deleted) |
-| `failed` | Terminal failure |
-| `stopped` | Deleted by its owner |
+curl -s "$FIRE/api/sandboxes/$ID/exec" -H "Authorization: Bearer $TOKEN" \
+  -d '{"command": ["sh", "-c", "echo hi; exit 3"]}'
+# {"exit_code":3,"stdout":"hi\n","stderr":""}
 
-## API
-
-All `/api/sandboxes` routes require a bearer token (`Authorization: Bearer <token>`)
-and only ever return the caller's own sandboxes.
-
-| Method | Route | |
-|--------|-------|-|
-| `GET` | `/health` | `ok` |
-| `POST` | `/api/auth/signup` · `/api/auth/login` · `/api/auth/logout` | session token |
-| `POST` | `/api/sandboxes` | create, blocks until running (~45 s timeout) |
-| `GET` | `/api/sandboxes` | list, newest first |
-| `GET` | `/api/sandboxes/{id}` | one sandbox, `404` if not yours |
-| `DELETE` | `/api/sandboxes/{id}` | stop and clean up |
-| `POST` | `/api/sandboxes/{id}/exec` | run a command in a `running` sandbox |
-
-```json
-POST /api/sandboxes
-{ "runtime": "node", "ttl": 3600, "vcpu_count": 1, "mem_size_mib": 256 }
+curl -s -X DELETE "$FIRE/api/sandboxes/$ID" -H "Authorization: Bearer $TOKEN"
 ```
 
-`runtime` is required; `ttl` defaults to 3600 s, `vcpu_count` to 1, `mem_size_mib` to 256. Those defaults are also the maximum: a worker counts its capacity in sandboxes of that size, so a larger `vcpu_count` or `mem_size_mib` is refused with `400`.
+A command that fails is a normal answer with its exit code, not an API error. If you forget to delete a sandbox, Fire removes it when its `ttl` (in seconds) runs out.
 
-```json
-POST /api/sandboxes/{id}/exec
-{ "command": ["sh", "-c", "echo hi; exit 3"], "env": { "NAME": "value" }, "cwd": "/home/user" }
+## Why Fire
 
-200 { "exit_code": 3, "stdout": "hi\n", "stderr": "" }
+- **Strong isolation by default.** Code runs behind a virtual machine boundary, and the process running that VM is itself locked down. There is no setting to turn this off.
+- **Your servers, your data.** Code and output stay on machines you control. Fire has no hosted service you must use.
+- **Many hosts, one API.** Add worker hosts and Fire picks one with room for each new sandbox.
+- **Built for failure.** Creation is retried, dead hosts are detected, expired sandboxes are removed. Restarting or redeploying a worker does not kill its VMs.
+
+## Quick start
+
+There are two ways in, depending on the machine you have.
+
+| | You need | You get |
+|---|---|---|
+| [**1. Explore the API**](#1-explore-the-api) | Any Linux or macOS machine | The orchestrator and its database, without running sandboxes |
+| [**2. Run real sandboxes**](#2-run-real-sandboxes) | An x86_64 Linux server with KVM | The whole system |
+
+### 1. Explore the API
+
+You need [Go](https://go.dev/dl/) 1.26+, Docker, `make`, `curl`, `jq` and [dbmate](https://github.com/amacneil/dbmate#installation), which applies the database migrations.
+
+```bash
+git clone https://github.com/Nallanos/fire2.git
+cd fire2
+
+cat > .env <<'ENV'
+POSTGRESQL_VERSION=16
+DATABASE_URL=postgresql://temporal:temporal@localhost:5432/temporal?sslmode=disable
+PORT=8081
+API_HOST=localhost:8081
+ENV
+
+make sandbox-up        # starts PostgreSQL in Docker
+make sandbox-migrate   # creates the tables
+make sandbox-api       # starts the orchestrator, keep it running
 ```
 
-`command` is required (`argv`: the program, then its arguments), `cwd` defaults to `/home/user`.
-A command that exits non-zero is a `200` with its `exit_code`; `stdout` and `stderr` are text.
-`400` for a command, directory or environment the sandbox refuses (the body says which) or a
-sandbox that is not `running`, `404` if the sandbox is not yours, `503` while its agent is not
-reachable yet (a VM is `running` seconds before its guest has started the agent), `504` after
-4 minutes. The command is killed if the client goes away.
+In a second terminal, create an account and make your first call:
 
-### MCP server
+```bash
+export FIRE=http://localhost:8081
 
-`cmd/mcp` exposes the same API as an [MCP](https://modelcontextprotocol.io) server over stdio,
-so an agent such as Claude Code can drive sandboxes: `create_sandbox`, `list_sandboxes`,
-`get_sandbox`, `exec_command`, `delete_sandbox`. It is an HTTP client of the API, like the web
-app, and never touches the database.
+TOKEN=$(curl -s "$FIRE/api/auth/signup" \
+  -d '{"email": "you@example.com", "password": "change-me-please"}' | jq -r .token)
+
+curl -s "$FIRE/api/sandboxes" -H "Authorization: Bearer $TOKEN"
+# []
+```
+
+Creating a sandbox now answers `503 no workers available`. That is expected: no host has joined yet. Next time, get a token from `/api/auth/login` with the same body.
+
+> [!TIP]
+> Keep `API_HOST` in your `.env`. Without it, the `make sandbox-*` helpers call the maintainer's own private deployment instead of your machine.
+
+### 2. Run real sandboxes
+
+A worker needs an **x86_64 Linux host with `/dev/kvm` and cgroup v2**. It runs as root and sets up block devices, jails and Firecracker, so use a dedicated server, not your laptop. Ansible does the setup:
+
+```bash
+make ansible-install                          # Ansible, in a local .venv
+make orchestrator-build orchestrator-deploy   # the API
+make ansible-build ansible-deploy             # the workers
+```
+
+These commands need your own hosts, database, kernel and root filesystem first. The [deployment guide](docs/deployment.md) covers each one in order.
+
+### 3. Connect your agent
+
+Build the MCP server and register it, here with Claude Code:
 
 ```bash
 go build -o ~/.local/bin/fire2-mcp ./cmd/mcp
+
 claude mcp add fire2 --scope user \
-  -e FIRE2_EMAIL=you@example.com -e FIRE2_PASSWORD=... \
+  -e FIRE2_API_URL=https://fire.example.com \
+  -e FIRE2_EMAIL=you@example.com \
+  -e FIRE2_PASSWORD=change-me-please \
   -- ~/.local/bin/fire2-mcp
 ```
 
-| Variable | |
-|----------|-|
-| `FIRE2_API_URL` | orchestrator URL, default `https://fire-orchestrator.duckdns.org` |
-| `FIRE2_TOKEN` | bearer token (e.g. from `cmd/devtoken` against a local stack) |
-| `FIRE2_EMAIL` · `FIRE2_PASSWORD` | or an account: the server logs in, and again when the session expires |
+Then ask your agent: *“Create a sandbox, check which kernel it runs, then delete it.”*
+
+Any MCP client that can start a stdio server works the same way. Always set `FIRE2_API_URL`: its default is the maintainer's instance.
+
+## How it works
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg">
+    <img src="docs/assets/architecture-light.svg" alt="Clients reach the orchestrator over MCP or HTTP. The orchestrator keeps its state in PostgreSQL and drives worker hosts over gRPC on a private network. On each worker, every microVM runs inside its own jailer, with its own kernel, the Fire agent and the untrusted command." width="100%">
+  </picture>
+</p>
+
+What happens when an agent creates a sandbox:
+
+1. **The API saves the request.** The sandbox and the job that will create it are written in one database transaction, so neither can exist without the other.
+2. **The scheduler picks a host.** It asks the live workers for their current load and favours the least used.
+3. **The worker prepares the VM.** The disk is a copy-on-write snapshot of a base image, so nothing is copied up front. The jail is built from scratch.
+4. **The microVM boots.** Fire's agent is the first process in the VM. There is no systemd to wait for.
+5. **Commands go in over vsock**, a direct channel between the host and the VM. No SSH and no network involved.
+
+Each VM is watched by a small process of its own, the shim. That is why a worker can crash, restart or be upgraded while its sandboxes keep running: the new worker finds them and takes them back.
+
+[Orchestration](docs/orchestration.md) explains states, retries and failure detection. [Architecture](docs/ARCHITECTURE.md) goes through a worker host in detail.
+
+## Isolation
+
+To reach your server, code has to escape the VM, and then the Firecracker process around it. That process runs under Firecracker's jailer with:
+
+| Layer | What it means |
+|---|---|
+| Its own user ID | One per live VM, never shared, outside the ranges ordinary users can map |
+| No privileges | No Linux capabilities, and a seccomp filter on system calls |
+| Its own root directory | It sees its jail, not the host's files |
+| Its own namespaces | Separate mounts, processes and network |
+| Resource limits | Hard caps on memory, CPU, processes and file size |
+| A capped console | A sandbox flooding its output cannot fill the host's disk |
+
+Fire **fails closed**: if the jailer is missing or badly configured, the worker refuses to start.
+
+Two things to know before you deploy:
+
+- Traffic between the orchestrator and the workers is **not encrypted or authenticated by Fire**. Keep it on a private network. The provided setup uses Tailscale.
+- Anyone who can reach the API can create an account. Put it behind your own access control if it is on the internet.
+
+## Performance
+
+Measured in December 2026 from an MCP client on the project's own hosts, with cold boots and no snapshots:
+
+| Operation | Time |
+|---|---|
+| Create a sandbox | 1.6 s |
+| Run a simple command | about 500 ms |
+| Delete a sandbox | about 100 ms |
+
+These are full round trips, network included, taken before the jailer was added. The jailer adds roughly 25 to 60 ms to creation. Inside the VM, the first command can run about 0.45 s after Firecracker starts.
 
 ## Project status
 
-The orchestration layer (API, job queue, state machine, retries, cleanup, heartbeats,
-auth) is complete and covered by integration tests. The Firecracker runtime boots VMs
-end to end on provisioned workers, but the root filesystem is still a minimal Alpine
-smoke-test image: per-runtime images (Node, Python, Go) are the next step, and the
-`runtime` / `image` fields are not yet mapped to them.
+| Works today | Not there yet |
+|---|---|
+| Create, list, inspect and delete sandboxes | Network access from inside a sandbox |
+| Run commands with arguments, environment and working directory | Snapshots, for much faster starts |
+| MCP server, HTTP API and a small web app | A distinct image per runtime: `node`, `python` and `go` boot the same one today |
+| Several worker hosts, with retries and failure detection | Sandboxes larger than 1 vCPU and 256 MiB |
+| Mandatory jailer around every VM | A one-command install |
 
-## Running it
+The API and the configuration can still change before v1.
 
-Requirements: Go 1.23+, PostgreSQL, [dbmate](https://github.com/amacneil/dbmate), and
-for workers a Linux host with KVM and Firecracker.
+**Do you run AI agents on your own machines?** I am looking for a few people to try Fire and tell me what they need. [Open an issue](https://github.com/Nallanos/fire2/issues/new) and describe your setup.
 
-```bash
-make sandbox-up        # PostgreSQL via docker compose
-make sandbox-migrate   # apply migrations (River creates its tables at API startup)
-make sandbox-start     # API + workers in the background, logs in .sandbox/
-make sandbox-smoke     # smoke-test the endpoints
-```
+## Documentation
 
-| Variable | Used by | |
-|----------|---------|-|
-| `DATABASE_URL` | API | Postgres connection string |
-| `PORT` | API | HTTP port |
-| `ORCHESTRATOR_GRPC_PORT` · `ORCHESTRATOR_GRPC_BIND_HOST` | API | gRPC receiver |
-| `HEARTBEAT_TIMEOUT` · `REAPER_INTERVAL` | API | worker liveness |
-| `SANDBOX_LIVENESS_TIMEOUT` · `SANDBOX_WORKER_LOST_TIMEOUT` | API | when a sandbox is failed for its worker's sake |
-| `ORCHESTRATOR_GRPC_ADDR` | worker | where to reach the API |
-| `WORKER_ID` · `WORKER_PORT` · `WORKER_GRPC_BIND_HOST` · `WORKER_ADVERTISED_HOST` | worker | identity and gRPC listener |
-| `WORKER_CPU_BUDGET` · `WORKER_MEM_BUDGET` | worker | capacity |
-| `FIRECRACKER_IMAGE_DIR` | worker | directory holding `vmlinux` and `rootfs.ext4` |
-| `FIRECRACKER_SANDBOX_DIR` | worker | per-sandbox working directories (default `/tmp`) |
-| `FIRECRACKER_INIT` | worker | `agent` (default): the agent as the VM's PID 1 (kernel arg `init=/usr/local/bin/fire2-agent`), no systemd; or `systemd`: the image's init |
-| `FIRECRACKER_KERNEL_LOG` | worker | `quiet` (default: the kernel prints only errors on the serial console) or `verbose` (whole boot log in the sandbox's `firecracker.log`, to debug a boot) |
-
-### The sandbox root filesystem
-
-Commands reach a sandbox through an **agent** (`cmd/agent`) that runs inside the VM and
-listens on vsock port 1024; Firecracker exposes that port to the worker as `exec.sock` in the
-sandbox's directory. So the root filesystem must hold the agent, started at boot, and
-`/home/user`. `make rootfs` adds them to a base image (an ext4 with systemd, such as
-Firecracker's Ubuntu 24.04 one), without root and without mounting anything:
-
-```bash
-make rootfs ROOTFS_BASE=~/ubuntu-24.04.ext4   # -> dist/rootfs.ext4
-```
-
-The script also removes what must not be shared by every VM or published with the image: the
-base's SSH host keys and `/root/.ssh/authorized_keys` (blocks zeroed, then checked in the
-image's raw bytes). Do not bake a secret into a base image.
-
-The agent starts as soon as the file systems are mounted (`rootfs/fire2-agent.service`, no
-default dependencies), and the units listed in `rootfs/masked-units` (with the reason for each) are
-masked so the boot does not spend time on them; the default target is `multi-user.target`. That is
-the `FIRECRACKER_INIT=systemd` mode. By default (`FIRECRACKER_INIT=agent`) the worker boots the
-kernel with `init=/usr/local/bin/fire2-agent` and the agent is PID 1 (see `cmd/agent/init.go`): it
-mounts `/proc /sys /dev /run /tmp`..., runs itself as a child and reaps zombies; there is no systemd
-in the VM, and the first command runs ~0.45 s after Firecracker starts instead of ~1.85 s. The same
-rootfs serves both, but it must be built from this repository: an older agent cannot be init.
-
-Host `dist/rootfs.ext4` where `firecracker_rootfs_url` points. `make firecracker-smoke` boots a
-VM from the images on a worker and runs a command in it, which fails if the agent is missing.
-
-### Deploying workers
-
-`ansible/playbook.yml` provisions a worker VM end to end: Firecracker, kernel and root
-filesystem images, Tailscale, a dedicated user and systemd units (several workers per
-host supported). `make ansible-deploy` runs it, `make ansible-smoke` checks the result.
+| Page | Read it to |
+|---|---|
+| [API reference](docs/api.md) | Call Fire over HTTP or MCP |
+| [Deployment](docs/deployment.md) | Install the orchestrator and the workers |
+| [Configuration](docs/configuration.md) | Look up an environment variable |
+| [Orchestration](docs/orchestration.md) | Understand sandbox states, retries and failures |
+| [Architecture](docs/ARCHITECTURE.md) | Understand a worker host and its isolation |
+| [State divergence](docs/state-divergence.md) (in French) | See how Fire recovers when the database and the hosts disagree |
 
 ## Development
 
 ```bash
-make test                          # unit tests
-go test -tags integration ./...    # integration tests against a real Postgres (Docker)
-make proto                         # regenerate gRPC code
+make test                         # unit tests
+go test -tags integration ./...   # integration tests, needs Docker
+make proto                        # regenerate the gRPC code
 ```
 
-SQL lives in `internal/db` (migrations with dbmate, queries generated with sqlc).
-`web/` holds a small React front end for signup and sandbox management.
+| Path | Contents |
+|---|---|
+| `cmd/` | The programs: `api`, `worker`, `fire2-shim`, `agent`, `mcp` and a few tools |
+| `internal/` | Their packages, most with a `CLAUDE.md` that explains the design |
+| `proto/`, `gen/` | gRPC definitions and generated code |
+| `rootfs/` | Builds the root filesystem sandboxes boot from |
+| `ansible/` | Deploys the orchestrator and the workers |
+| `web/` | The web app, in React |
+
+Issues and pull requests are welcome. For a large change, open an issue first so we can agree on the direction.
+
+## License
+
+Fire is licensed under the [Apache License 2.0](LICENSE).
