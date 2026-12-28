@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 260" width="1200" height="260" role="img" aria-labelledby="t d"><title id="t">Fire</title><desc id="d">Fire: sandboxes for AI agents, on your own servers.</desc>
+<rect x="0.5" y="0.5" width="1199" height="259" rx="16" fill="#151b23" stroke="#3d444d" />
+<g transform="translate(64 70) scale(0.4)"><rect width="300" height="300" rx="56" fill="#c2410c"/><path fill="#fff" d="M90 60h130v38h-90v34h65v36h-65v72H90z"/></g>
+<text x="216" y="124" fill="#f0f6fc" font-size="64" font-weight="700" text-anchor="start" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">Fire</text>
+<text x="218" y="168" fill="#f0f6fc" font-size="24" font-weight="500" text-anchor="start" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">Sandboxes for AI agents, on your own servers.</text>
+<rect x="880" y="52" width="256" height="44" rx="8" fill="#0d1117" stroke="#3d444d" />
+<rect x="892" y="62" width="52" height="24" rx="5" fill="#151b23" stroke="#3d444d" />
+<rect x="952" y="62" width="52" height="24" rx="5" fill="#f97316" stroke="none" />
+<rect x="1012" y="62" width="52" height="24" rx="5" fill="#151b23" stroke="#3d444d" />
+<rect x="1072" y="62" width="52" height="24" rx="5" fill="#151b23" stroke="#3d444d" />
+<rect x="880" y="108" width="256" height="44" rx="8" fill="#0d1117" stroke="#3d444d" />
+<rect x="892" y="118" width="52" height="24" rx="5" fill="#f97316" stroke="none" />
+<rect x="952" y="118" width="52" height="24" rx="5" fill="#151b23" stroke="#3d444d" />
+<rect x="1012" y="118" width="52" height="24" rx="5" fill="#f97316" stroke="none" />
+<rect x="1072" y="118" width="52" height="24" rx="5" fill="#151b23" stroke="#3d444d" />
+<rect x="880" y="164" width="256" height="44" rx="8" fill="#0d1117" stroke="#3d444d" />
+<rect x="892" y="174" width="52" height="24" rx="5" fill="#151b23" stroke="#3d444d" />
+<rect x="952" y="174" width="52" height="24" rx="5" fill="#f97316" stroke="none" />
+<rect x="1012" y="174" width="52" height="24" rx="5" fill="#151b23" stroke="#3d444d" />
+<rect x="1072" y="174" width="52" height="24" rx="5" fill="#151b23" stroke="#3d444d" />
+</svg>

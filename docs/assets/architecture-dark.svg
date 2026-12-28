@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 544" width="1200" height="544" role="img" aria-labelledby="t d"><title id="t">How Fire is put together</title><desc id="d">Clients reach the orchestrator over MCP or HTTP. The orchestrator stores state and jobs in PostgreSQL and drives worker hosts over gRPC on a private network. Each worker runs microVMs, each one inside its own Firecracker jailer, with its own kernel, the Fire agent as PID 1 and the untrusted command.</desc>
+<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#7d8590"/></marker></defs>
+<rect x="0.5" y="0.5" width="1199" height="543" rx="16" fill="#0d1117" stroke="#3d444d" />
+<text x="40" y="48" fill="#9198a1" font-size="15.6" font-weight="600" text-anchor="start" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">Clients</text>
+<text x="330" y="48" fill="#9198a1" font-size="15.6" font-weight="600" text-anchor="start" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">Orchestrator</text>
+<text x="720" y="48" fill="#9198a1" font-size="15.6" font-weight="600" text-anchor="start" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">Worker host, one or many</text>
+<rect x="40" y="110" width="170" height="84" rx="10" fill="#151b23" stroke="#3d444d" />
+<text x="60" y="147" fill="#f0f6fc" font-size="17" font-weight="600" text-anchor="start" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">AI agent</text>
+<text x="60" y="171" fill="#9198a1" font-size="15.6" font-weight="400" text-anchor="start" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">over MCP</text>
+<rect x="40" y="230" width="170" height="84" rx="10" fill="#151b23" stroke="#3d444d" />
+<text x="60" y="267" fill="#f0f6fc" font-size="17" font-weight="600" text-anchor="start" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">Your code</text>
+<text x="60" y="291" fill="#9198a1" font-size="15.6" font-weight="400" text-anchor="start" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">over HTTP</text>
+<rect x="40" y="350" width="170" height="84" rx="10" fill="#151b23" stroke="#3d444d" />
+<text x="60" y="387" fill="#f0f6fc" font-size="17" font-weight="600" text-anchor="start" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">Web app</text>
+<text x="60" y="411" fill="#9198a1" font-size="15.6" font-weight="400" text-anchor="start" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">React</text>
+<path d="M210 152H270V250H326" fill="none" stroke="#7d8590" stroke-width="1.8" marker-end="url(#a)"/>
+<path d="M210 272H326" fill="none" stroke="#7d8590" stroke-width="1.8" marker-end="url(#a)"/>
+<path d="M210 392H270V294H326" fill="none" stroke="#7d8590" stroke-width="1.8" marker-end="url(#a)"/>
+<rect x="330" y="70" width="250" height="300" rx="10" fill="#151b23" stroke="#3d444d" />
+<rect x="344" y="84" width="222" height="60" rx="8" fill="#0d1117" stroke="#3d444d" />
+<text x="360" y="110" fill="#f0f6fc" font-size="16" font-weight="600" text-anchor="start" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">HTTP API</text>
+<text x="360" y="131" fill="#9198a1" font-size="15.2" font-weight="400" text-anchor="start" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">accounts and ownership</text>
+<rect x="344" y="154" width="222" height="60" rx="8" fill="#0d1117" stroke="#3d444d" />
+<text x="360" y="180" fill="#f0f6fc" font-size="16" font-weight="600" text-anchor="start" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">Scheduler</text>
+<text x="360" y="201" fill="#9198a1" font-size="15.2" font-weight="400" text-anchor="start" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">picks a host with room</text>
+<rect x="344" y="224" width="222" height="60" rx="8" fill="#0d1117" stroke="#3d444d" />
+<text x="360" y="250" fill="#f0f6fc" font-size="16" font-weight="600" text-anchor="start" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">Job queue</text>
+<text x="360" y="271" fill="#9198a1" font-size="15.2" font-weight="400" text-anchor="start" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">retries and cleanup</text>
+<rect x="344" y="294" width="222" height="60" rx="8" fill="#0d1117" stroke="#3d444d" />
+<text x="360" y="320" fill="#f0f6fc" font-size="16" font-weight="600" text-anchor="start" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">Reapers</text>
+<text x="360" y="341" fill="#9198a1" font-size="15.2" font-weight="400" text-anchor="start" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">expired and lost sandboxes</text>
+<rect x="330" y="430" width="250" height="84" rx="10" fill="#151b23" stroke="#3d444d" />
+<text x="350" y="467" fill="#f0f6fc" font-size="17" font-weight="600" text-anchor="start" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">PostgreSQL</text>
+<text x="350" y="491" fill="#9198a1" font-size="15.6" font-weight="400" text-anchor="start" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">every state and every job</text>
+<path d="M455 374V426" fill="none" stroke="#7d8590" stroke-width="1.8" marker-end="url(#a)" marker-start="url(#a)"/>
+<path d="M584 220H716" fill="none" stroke="#7d8590" stroke-width="1.8" marker-end="url(#a)" marker-start="url(#a)"/>
+<text x="650" y="204" fill="#f0f6fc" font-size="15.6" font-weight="600" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">gRPC</text>
+<text x="650" y="244" fill="#9198a1" font-size="14.8" font-weight="400" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">private</text>
+<text x="650" y="262" fill="#9198a1" font-size="14.8" font-weight="400" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">network</text>
+<rect x="720" y="70" width="440" height="444" rx="10" fill="#151b23" stroke="#3d444d" />
+<rect x="736" y="84" width="408" height="60" rx="8" fill="#0d1117" stroke="#3d444d" />
+<text x="752" y="110" fill="#f0f6fc" font-size="16" font-weight="600" text-anchor="start" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">Worker</text>
+<text x="752" y="131" fill="#9198a1" font-size="15.2" font-weight="400" text-anchor="start" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">starts, watches and removes the VMs on this host</text>
+<path d="M836 144V170" fill="none" stroke="#7d8590" stroke-width="1.8" marker-end="url(#a)"/>
+<rect x="736" y="174" width="200" height="326" rx="10" fill="#2a1710" stroke="#7c3a17" />
+<text x="752" y="202" fill="#f97316" font-size="16" font-weight="600" text-anchor="start" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">Jailer</text>
+<text x="752" y="223" fill="#9198a1" font-size="14.8" font-weight="400" text-anchor="start" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">UID, chroot, cgroup,</text>
+<text x="752" y="241" fill="#9198a1" font-size="14.8" font-weight="400" text-anchor="start" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">namespaces</text>
+<rect x="748" y="256" width="176" height="232" rx="8" fill="#0d1117" stroke="#7c3a17" />
+<text x="762" y="283" fill="#f0f6fc" font-size="15.6" font-weight="600" text-anchor="start" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">Firecracker microVM</text>
+<rect x="760" y="298" width="152" height="46" rx="6" fill="#151b23" stroke="#3d444d" />
+<text x="772" y="326" fill="#f0f6fc" font-size="15.2" font-weight="400" text-anchor="start" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">Own Linux kernel</text>
+<rect x="760" y="354" width="152" height="46" rx="6" fill="#151b23" stroke="#3d444d" />
+<text x="772" y="382" fill="#f0f6fc" font-size="15.2" font-weight="400" text-anchor="start" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">Fire agent, PID 1</text>
+<rect x="760" y="410" width="152" height="62" rx="6" fill="#c2410c" stroke="none" />
+<text x="772" y="437" fill="#ffffff" font-size="15.6" font-weight="600" text-anchor="start" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">Untrusted code</text>
+<text x="772" y="457" fill="#ffffff" font-size="14.8" font-weight="400" text-anchor="start" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">your command</text>
+<path d="M1044 144V170" fill="none" stroke="#7d8590" stroke-width="1.8" marker-end="url(#a)"/>
+<rect x="944" y="174" width="200" height="326" rx="10" fill="#2a1710" stroke="#7c3a17" />
+<text x="960" y="202" fill="#f97316" font-size="16" font-weight="600" text-anchor="start" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">Jailer</text>
+<text x="960" y="223" fill="#9198a1" font-size="14.8" font-weight="400" text-anchor="start" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">UID, chroot, cgroup,</text>
+<text x="960" y="241" fill="#9198a1" font-size="14.8" font-weight="400" text-anchor="start" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">namespaces</text>
+<rect x="956" y="256" width="176" height="232" rx="8" fill="#0d1117" stroke="#7c3a17" />
+<text x="970" y="283" fill="#f0f6fc" font-size="15.6" font-weight="600" text-anchor="start" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">Firecracker microVM</text>
+<rect x="968" y="298" width="152" height="46" rx="6" fill="#151b23" stroke="#3d444d" />
+<text x="980" y="326" fill="#f0f6fc" font-size="15.2" font-weight="400" text-anchor="start" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">Own Linux kernel</text>
+<rect x="968" y="354" width="152" height="46" rx="6" fill="#151b23" stroke="#3d444d" />
+<text x="980" y="382" fill="#f0f6fc" font-size="15.2" font-weight="400" text-anchor="start" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">Fire agent, PID 1</text>
+<rect x="968" y="410" width="152" height="62" rx="6" fill="#c2410c" stroke="none" />
+<text x="980" y="437" fill="#ffffff" font-size="15.6" font-weight="600" text-anchor="start" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">Untrusted code</text>
+<text x="980" y="457" fill="#ffffff" font-size="14.8" font-weight="400" text-anchor="start" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">your command</text>
+</svg>
