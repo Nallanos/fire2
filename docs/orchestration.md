@@ -4,20 +4,11 @@ How Fire creates a sandbox, keeps track of it and recovers when something breaks
 
 ## Life of a sandbox
 
-```mermaid
-stateDiagram-v2
-    direction LR
-    [*] --> pending
-    pending --> scheduling
-    scheduling --> assigned
-    assigned --> starting
-    starting --> running
-    running --> cleanup_pending
-    cleanup_pending --> stopped: deleted or expired
-    cleanup_pending --> failed: failure
-    stopped --> [*]
-    failed --> [*]
 ```
+pending → scheduling → assigned → starting → running → cleanup_pending → stopped | failed
+```
+
+It ends in `stopped` when it is deleted or expires, and in `failed` when something went wrong.
 
 A sandbox can enter `cleanup_pending` from any earlier status, not only from `running`.
 
